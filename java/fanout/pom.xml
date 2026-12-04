@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Cluster fanout harness: GLIDE Java vs Lettuce, Jedis, Redisson. One fat jar per client and version,
+  built with only that client on the classpath (the core reads server INFO over a plain socket):
+    mvn -q -Dclient=glide    -Dclient.version=2.6.0          package
+    mvn -q -Dclient=lettuce  -Dclient.version=6.9.0.RELEASE  package
+    mvn -q -Dclient=jedis    -Dclient.version=8.1.0          package
+    mvn -q -Dclient=redisson -Dclient.version=4.8.0          package
+  Prefill (SET k:0..k:N-1) runs from a lettuce jar with the prefill flag.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>io.valkey</groupId>
+    <artifactId>fanout</artifactId>
+    <version>2.0.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <client>glide</client>
+        <client.version>2.6.0</client.version>
+        <engine.class>GlideEngine</engine.class>
+        <glide.classifier>linux-x86_64</glide.classifier>
+        <hdrhistogram.version>2.2.2</hdrhistogram.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.hdrhistogram</groupId>
+            <artifactId>HdrHistogram</artifactId>
+            <version>${hdrhistogram.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-nop</artifactId>
+            <version>2.0.16</version>
+        </dependency>
+    </dependencies>
+
+    <profiles>
+        <profile>
+            <id>glide</id>
+            <activation><property><name>client</name><value>glide</value></property></activation>
+            <properties><engine.class>GlideEngine</engine.class></properties>
+            <dependencies>
+                <dependency>
+                    <groupId>io.valkey</groupId>
+                    <artifactId>valkey-glide</artifactId>
+                    <version>${client.version}</version>
+                    <classifier>${glide.classifier}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>lettuce</id>
+            <activation><property><name>client</name><value>lettuce</value></property></activation>
+            <properties><engine.class>LettuceEngine</engine.class></properties>
+            <dependencies>
+                <dependency>
+                    <groupId>io.lettuce</groupId>
+                    <artifactId>lettuce-core</artifactId>
+                    <version>${client.version}</version>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>jedis</id>
+            <activation><property><name>client</name><value>jedis</value></property></activation>
+            <properties><engine.class>JedisEngine</engine.class></properties>
+            <dependencies>
+                <dependency>
+                    <groupId>redis.clients</groupId>
+                    <artifactId>jedis</artifactId>
+                    <version>${client.version}</version>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>redisson</id>
+            <activation><property><name>client</name><value>redisson</value></property></activation>
+            <properties><engine.class>RedissonEngine</engine.class></properties>
+            <dependencies>
+                <dependency>
+                    <groupId>org.redisson</groupId>
+                    <artifactId>redisson</artifactId>
+                    <version>${client.version}</version>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
+
+    <build>
+        <finalName>fanout</finalName>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+            </resource>
+        </resources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <includes>
+                        <include>fanout/Main.java</include>
+                        <include>fanout/Engine.java</include>
+                        <include>fanout/${engine.class}.java</include>
+                    </includes>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals><goal>shade</goal></goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>fanout.Main</mainClass>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
