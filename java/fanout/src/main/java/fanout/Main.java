@@ -26,7 +26,10 @@ import org.HdrHistogram.Histogram;
  * (fixed intended start times, latency from the intended start: no coordinated omission).
  *
  * <p>Output lines: RESULT (json), CONFIG (json), HDR (percentile distribution, ms), THREADS
- * (per-thread-group CPU), SERVER_CPU_CORES (per node, from INFO cpu), ERRORS.
+ * (per-thread-group CPU), SERVER_CPU_CORES (per node host:port, from INFO cpu), ERRORS.
+ *
+ * <p>--tls connects every client (and the INFO side channel) with TLS; --standalone uses each
+ * library's non-cluster client against the first --hosts address.
  */
 public final class Main {
     static final Map<String, String> A = new HashMap<>();
@@ -38,6 +41,12 @@ public final class Main {
     static int i(String k, int d) {
         return Integer.parseInt(s(k, Integer.toString(d)));
     }
+
+    /** --tls: every client and the INFO side channel connect with TLS. */
+    static boolean TLS = false;
+
+    /** --standalone: non-cluster client against the first --hosts address (no cross-node fanout). */
+    static boolean STANDALONE = false;
 
     static volatile int phase = 0; // 0 warmup, 1 measure, 2 stop
     static final ConcurrentHashMap<String, AtomicLong> ERRORS = new ConcurrentHashMap<>();
@@ -96,6 +105,8 @@ public final class Main {
             if (eq < 0) A.put(a.substring(2), "true");
             else A.put(a.substring(2, eq), a.substring(eq + 1));
         }
+        TLS = A.containsKey("tls");
+        STANDALONE = A.containsKey("standalone");
         String clientName = s("client", "glide");
         String mode = s("mode", "individual");
         int threads = i("threads", 24);
@@ -177,18 +188,20 @@ public final class Main {
         }
         Thread.sleep(warm * 1000L);
         ERRORS.clear();
-        String defNodes = "";
-        for (int p = 7100; p <= 7105; p++) defNodes += (p > 7100 ? "," : "") + serverIp + ":" + p;
-        String[] nodes = s("server-nodes", defNodes).split(",");
+        // server nodes for INFO cpu/stats: --server-nodes=h:p,..., else every node CLUSTER NODES lists
+        // (cluster mode) or the --hosts addresses (standalone)
+        String[] nodes = A.containsKey("server-nodes") ? s("server-nodes", "").split(",") : discoverNodes(addrs);
         double[] sc0 = serverCpu(nodes);
         long[] cmds0 = serverCmds(nodes);
         Path self = Path.of("/proc/self/stat");
         long[] c0 = procTicks(self);
         Map<String, long[]> th0 = threadTicks();
         long w0 = System.nanoTime();
+        String winStart = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
         phase = 1;
         Thread.sleep(dur * 1000L);
         long w1 = System.nanoTime();
+        String winEnd = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
         long[] c1 = procTicks(self);
         Map<String, long[]> th1 = threadTicks();
         phase = 2;
@@ -243,13 +256,14 @@ public final class Main {
                                 + "\"warmup_s\":%d,\"secs\":%.1f,\"requests\":%d,\"rps\":%.0f,\"cmdps\":%.0f,\"errors\":%d,"
                                 + "\"p50_us\":%.1f,\"p75_us\":%.1f,\"p90_us\":%.1f,\"p99_us\":%.1f,\"p999_us\":%.1f,\"p9999_us\":%.1f,\"max_us\":%.1f,\"mean_us\":%.1f,"
                                 + "\"cpu_cores\":%.3f,\"user_cores\":%.3f,\"us_per_req\":%.2f,\"us_per_cmd\":%.3f,\"server_cmds_per_s\":%.0f,"
+                                + "\"tls\":%b,\"topology\":\"%s\",\"window_start_utc\":\"%s\",\"window_end_utc\":\"%s\",\"server_nodes\":%d,"
                                 + "\"versions\":\"%s\"}",
                         label, rate, clientName, mode, cap, fanout, threads, nClients, warm, secs, n, rps, cmdps, e,
                         all.getValueAtPercentile(50) / 1e3, all.getValueAtPercentile(75) / 1e3, all.getValueAtPercentile(90) / 1e3,
                         all.getValueAtPercentile(99) / 1e3, all.getValueAtPercentile(99.9) / 1e3,
                         all.getValueAtPercentile(99.99) / 1e3, all.getMaxValue() / 1e3, all.getMean() / 1e3,
                         cores, userSec / secs, cpuSec * 1e6 / Math.max(1, n), cpuSec * 1e6 / Math.max(1, n * fanout),
-                        srvCmds / secs, versions());
+                        srvCmds / secs, TLS, STANDALONE ? "standalone" : "cluster", winStart, winEnd, nodes.length, versions());
         System.out.println("RESULT " + line);
         System.out.println("CONFIG {" + eng.config() + "}");
         double[] pcts = {0, 10, 20, 30, 40, 50, 60, 70, 75, 80, 85, 90, 92.5, 95, 96, 97, 97.5, 98, 98.5, 99, 99.25, 99.5,
@@ -262,7 +276,7 @@ public final class Main {
         System.out.println("THREADS " + tsb);
         StringBuilder ssb = new StringBuilder();
         for (int k = 0; k < nodes.length; k++)
-            ssb.append(String.format("%s=%.2f ", nodes[k].substring(nodes[k].indexOf(':') + 1), (sc1[k] - sc0[k]) / secs));
+            ssb.append(String.format("%s=%.2f ", nodes[k], (sc1[k] - sc0[k]) / secs));
         System.out.println("SERVER_CPU_CORES " + ssb);
         StringBuilder eb = new StringBuilder("{");
         ERRORS.forEach((k, v) -> eb.append(eb.length() > 1 ? "," : "").append('"').append(k).append("\":").append(v.get()));
@@ -275,12 +289,69 @@ public final class Main {
         System.exit(0);
     }
 
+    /** RESP request with a bulk-string reply (INFO, CLUSTER NODES) over one plain or TLS socket. */
+    static String command(String hp, String... args) {
+        String[] a = hp.split(":");
+        try (Socket raw = new Socket()) {
+            raw.connect(new InetSocketAddress(a[0], Integer.parseInt(a[1])), 2000);
+            raw.setSoTimeout(2000);
+            Socket so = TLS
+                    ? ((javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault())
+                            .createSocket(raw, a[0], Integer.parseInt(a[1]), true)
+                    : raw;
+            StringBuilder req = new StringBuilder("*" + args.length + "\r\n");
+            for (String x : args) req.append('$').append(x.length()).append("\r\n").append(x).append("\r\n");
+            OutputStream os = so.getOutputStream();
+            os.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            os.flush();
+            InputStream in = new BufferedInputStream(so.getInputStream());
+            StringBuilder hdr = new StringBuilder();
+            int ch;
+            while ((ch = in.read()) != '\n' && ch >= 0) hdr.append((char) ch);
+            String h = hdr.toString().trim();
+            if (!h.startsWith("$") && !h.startsWith("=")) return "";
+            int len = Integer.parseInt(h.substring(1));
+            return new String(in.readNBytes(len), StandardCharsets.US_ASCII);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Every node (primaries and replicas) from CLUSTER NODES on the first seed; falls back to the seeds. */
+    static String[] discoverNodes(List<String[]> addrs) {
+        List<String> out = new ArrayList<>();
+        if (!STANDALONE) {
+            String cn = command(addrs.get(0)[0] + ":" + addrs.get(0)[1], "CLUSTER", "NODES");
+            for (String l : cn.split("\r?\n")) {
+                String[] f = l.trim().split(" ");
+                if (f.length < 3 || f[2].contains("fail") || f[2].contains("noaddr")) continue;
+                String ep = f[1];
+                int at = ep.indexOf('@');
+                String ipPort = at >= 0 ? ep.substring(0, at) : ep;
+                int comma = ep.indexOf(',');
+                String host = comma >= 0 ? ep.substring(comma + 1) : null;
+                int colon = ipPort.lastIndexOf(':');
+                String ip = ipPort.substring(0, colon);
+                String port = ipPort.substring(colon + 1);
+                if (ip.isEmpty() && host != null) ip = host;
+                if (!ip.isEmpty()) out.add(ip + ":" + port);
+            }
+        }
+        if (out.isEmpty()) for (String[] a : addrs) out.add(a[0] + ":" + a[1]);
+        java.util.Collections.sort(out);
+        return out.toArray(new String[0]);
+    }
+
     /** One plain RESP INFO request over a socket (no client library, so every engine jar reads it the same way). */
     static String info(String hp, String section) {
         String[] a = hp.split(":");
-        try (Socket so = new Socket()) {
-            so.connect(new InetSocketAddress(a[0], Integer.parseInt(a[1])), 2000);
-            so.setSoTimeout(2000);
+        try (Socket raw = new Socket()) {
+            raw.connect(new InetSocketAddress(a[0], Integer.parseInt(a[1])), 2000);
+            raw.setSoTimeout(2000);
+            Socket so = TLS
+                    ? ((javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault())
+                            .createSocket(raw, a[0], Integer.parseInt(a[1]), true)
+                    : raw;
             OutputStream os = so.getOutputStream();
             os.write(("*2\r\n$4\r\nINFO\r\n$" + section.length() + "\r\n" + section + "\r\n").getBytes(StandardCharsets.US_ASCII));
             os.flush();

@@ -1,12 +1,16 @@
 package fanout;
 
 import io.lettuce.core.KeyValue;
+import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslVerifyMode;
+import io.lettuce.core.api.StatefulConnection;
+import io.lettuce.core.api.StatefulRedisConnection;
+import io.lettuce.core.api.async.RedisStringAsyncCommands;
 import io.lettuce.core.cluster.ClusterClientOptions;
 import io.lettuce.core.cluster.RedisClusterClient;
 import io.lettuce.core.cluster.api.StatefulRedisClusterConnection;
-import io.lettuce.core.cluster.api.async.RedisAdvancedClusterAsyncCommands;
 import io.lettuce.core.codec.StringCodec;
 import io.lettuce.core.dynamic.Commands;
 import io.lettuce.core.dynamic.RedisCommandFactory;
@@ -21,9 +25,10 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Lettuce: one RedisClusterClient + one shared StatefulRedisClusterConnection (async API), read from
- * primary (Lettuce default). Modes: individual, autoflush (setAutoFlushCommands(false), the calling
- * thread flushes every cap commands), batchsize (@BatchSize(cap) command interface), mget.
+ * Lettuce: one RedisClusterClient (RedisClient with --standalone) + one shared connection (async
+ * API), read from primary (Lettuce default). Modes: individual, autoflush (setAutoFlushCommands(false),
+ * the calling thread flushes every cap commands), batchsize (@BatchSize(cap) command interface), mget.
+ * --tls connects with SSL; --tls-verify=full|ca|none picks the peer verification (default full).
  */
 public final class LettuceEngine implements Engine {
     interface BGet extends Commands {
@@ -45,11 +50,27 @@ public final class LettuceEngine implements Engine {
 
     final ClientResources res;
     final RedisClusterClient client;
-    final StatefulRedisClusterConnection<String, String>[] conns;
-    final RedisAdvancedClusterAsyncCommands<String, String>[] async;
+    final RedisClient sclient;
+    final StatefulConnection<String, String>[] conns;
+    final RedisStringAsyncCommands<String, String>[] async;
     final BGet[] batchers;
     final String mode;
     final int cap;
+
+    static RedisURI uri(String[] a) {
+        RedisURI.Builder b = RedisURI.builder().withHost(a[0]).withPort(Integer.parseInt(a[1]));
+        b.withTimeout(Duration.ofMillis(Main.i("timeout-ms", 1000) > 0 ? Main.i("timeout-ms", 1000) : 1000));
+        if (Main.TLS) {
+            b.withSsl(true);
+            b.withVerifyPeer(
+                    switch (Main.s("tls-verify", "full")) {
+                        case "none" -> SslVerifyMode.NONE;
+                        case "ca" -> SslVerifyMode.CA;
+                        default -> SslVerifyMode.FULL;
+                    });
+        }
+        return b.build();
+    }
 
     @SuppressWarnings("unchecked")
     public LettuceEngine(List<String[]> addrs, int nClients, String mode, int cap) {
@@ -59,20 +80,29 @@ public final class LettuceEngine implements Engine {
         if (Main.A.containsKey("lettuce-io")) rb.ioThreadPoolSize(Main.i("lettuce-io", 4));
         res = rb.build();
         List<RedisURI> uris = new ArrayList<>();
-        for (String[] a : addrs) {
-            RedisURI u = RedisURI.create(a[0], Integer.parseInt(a[1]));
-            u.setTimeout(Duration.ofMillis(Main.i("timeout-ms", 1000) > 0 ? Main.i("timeout-ms", 1000) : 1000));
-            uris.add(u);
+        for (String[] a : addrs) uris.add(uri(a));
+        if (Main.STANDALONE) {
+            client = null;
+            sclient = RedisClient.create(res, uris.get(0));
+        } else {
+            sclient = null;
+            client = RedisClusterClient.create(res, uris);
+            client.setOptions(ClusterClientOptions.builder().build());
         }
-        client = RedisClusterClient.create(res, uris);
-        client.setOptions(ClusterClientOptions.builder().build());
-        conns = new StatefulRedisClusterConnection[nClients];
-        async = new RedisAdvancedClusterAsyncCommands[nClients];
+        conns = new StatefulConnection[nClients];
+        async = new RedisStringAsyncCommands[nClients];
         batchers = new BGet[nClients];
         for (int c = 0; c < nClients; c++) {
-            conns[c] = client.connect(StringCodec.UTF8);
+            if (Main.STANDALONE) {
+                StatefulRedisConnection<String, String> sc = sclient.connect(StringCodec.UTF8);
+                conns[c] = sc;
+                async[c] = sc.async();
+            } else {
+                StatefulRedisClusterConnection<String, String> cc = client.connect(StringCodec.UTF8);
+                conns[c] = cc;
+                async[c] = cc.async();
+            }
             if (mode.equals("autoflush")) conns[c].setAutoFlushCommands(false);
-            async[c] = conns[c].async();
             if (mode.equals("batchsize")) {
                 RedisCommandFactory f = new RedisCommandFactory(conns[c]);
                 batchers[c] =
@@ -88,13 +118,15 @@ public final class LettuceEngine implements Engine {
 
     public String config() {
         return String.format(
-                "\"timeout_ms\":%d,\"readFrom\":\"UPSTREAM(default)\",\"connections\":%d,\"io_threads\":%d,\"batch_mode\":\"%s\",\"batch_cap\":%d",
-                Main.i("timeout-ms", 1000), conns.length, res.ioThreadPoolSize(), mode, cap);
+                "\"timeout_ms\":%d,\"readFrom\":\"UPSTREAM(default)\",\"connections\":%d,\"io_threads\":%d,\"batch_mode\":\"%s\",\"batch_cap\":%d,"
+                        + "\"ssl\":%b,\"verify_peer\":\"%s\",\"client_class\":\"%s\"",
+                Main.i("timeout-ms", 1000), conns.length, res.ioThreadPoolSize(), mode, cap, Main.TLS,
+                Main.TLS ? Main.s("tls-verify", "full") : "-", Main.STANDALONE ? "RedisClient" : "RedisClusterClient");
     }
 
     public int request(int tid, String[] keys) throws Exception {
         int ci = tid % conns.length;
-        RedisAdvancedClusterAsyncCommands<String, String> as = async[ci];
+        RedisStringAsyncCommands<String, String> as = async[ci];
         int errs = 0;
         switch (mode) {
             case "individual":
@@ -152,15 +184,17 @@ public final class LettuceEngine implements Engine {
 
     public void close() {
         for (var c : conns) c.close();
-        client.shutdown();
+        if (client != null) client.shutdown();
+        if (sclient != null) sclient.shutdown();
         res.shutdown();
     }
 
-    /** SET k:0..k:(n-1) to a value of valueSize bytes, pipelined, 8 threads. */
+    /** SET k:0..k:(n-1) to a value of valueSize bytes, pipelined, 8 threads (cluster or --standalone, --tls). */
     public static void prefill(List<String[]> addrs, int nKeys, int valueSize) throws Exception {
         List<RedisURI> uris = new ArrayList<>();
-        for (String[] a : addrs) uris.add(RedisURI.create(a[0], Integer.parseInt(a[1])));
-        RedisClusterClient client = RedisClusterClient.create(uris);
+        for (String[] a : addrs) uris.add(uri(a));
+        RedisClusterClient client = Main.STANDALONE ? null : RedisClusterClient.create(uris);
+        RedisClient sclient = Main.STANDALONE ? RedisClient.create(uris.get(0)) : null;
         String value = "v".repeat(valueSize);
         int nt = 8;
         Thread[] ts = new Thread[nt];
@@ -171,9 +205,18 @@ public final class LettuceEngine implements Engine {
             ts[t] =
                     new Thread(
                             () -> {
-                                var conn = client.connect(StringCodec.UTF8);
+                                StatefulConnection<String, String> conn;
+                                RedisStringAsyncCommands<String, String> as;
+                                if (sclient != null) {
+                                    var sc = sclient.connect(StringCodec.UTF8);
+                                    conn = sc;
+                                    as = sc.async();
+                                } else {
+                                    var cc = client.connect(StringCodec.UTF8);
+                                    conn = cc;
+                                    as = cc.async();
+                                }
                                 conn.setAutoFlushCommands(false);
-                                var as = conn.async();
                                 List<RedisFuture<String>> fs = new ArrayList<>();
                                 for (int k = tid; k < nKeys; k += nt) {
                                     fs.add(as.set("k:" + k, value));
@@ -207,6 +250,7 @@ public final class LettuceEngine implements Engine {
         double s = (System.nanoTime() - t0) / 1e9;
         System.out.printf(
                 "PREFILL keys=%d value=%dB secs=%.1f rate=%.0f/s errors=%s%n", done.get(), valueSize, s, done.get() / s, Main.ERRORS);
-        client.shutdown();
+        if (client != null) client.shutdown();
+        if (sclient != null) sclient.shutdown();
     }
 }

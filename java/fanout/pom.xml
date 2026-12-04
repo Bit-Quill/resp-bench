@@ -2,11 +2,11 @@
 <!--
   Cluster fanout harness: GLIDE Java vs Lettuce, Jedis, Redisson. One fat jar per client and version,
   built with only that client on the classpath (the core reads server INFO over a plain socket):
-    mvn -q -Dclient=glide    -Dclient.version=2.6.0          package
-    mvn -q -Dclient=lettuce  -Dclient.version=6.9.0.RELEASE  package
+    mvn -q -Dclient=glide    -Dclient.version=v2.7.0-rc1     package
+    mvn -q -Dclient=lettuce  -Dclient.version=7.9.0.RELEASE  package
     mvn -q -Dclient=jedis    -Dclient.version=8.1.0          package
     mvn -q -Dclient=redisson -Dclient.version=4.8.0          package
-  Prefill (SET k:0..k:N-1) runs from a lettuce jar with the prefill flag.
+  Prefill (SET k:0..k:N-1) runs from a lettuce jar with the prefill flag (add tls / standalone as needed).
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -21,7 +21,7 @@
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <client>glide</client>
-        <client.version>2.6.0</client.version>
+        <client.version>v2.7.0-rc1</client.version>
         <engine.class>GlideEngine</engine.class>
         <glide.classifier>linux-x86_64</glide.classifier>
         <hdrhistogram.version>2.2.2</hdrhistogram.version>
