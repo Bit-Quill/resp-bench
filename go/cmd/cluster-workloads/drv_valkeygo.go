@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -12,9 +14,35 @@ import (
 
 type vkDrv struct{ c valkey.Client }
 
+// tlsConfigFor returns nil without -tls. With -tls it verifies the server certificate
+// against the system roots; the expected name is -tlsservername, or the host of the
+// first -addrs entry when that is a DNS name (node addresses learned from the cluster
+// topology may be IPs, so the seed's name is used for every node).
+func tlsConfigFor(addr string) *tls.Config {
+	if !*fTLS {
+		return nil
+	}
+	name := *fTLSServerName
+	if name == "" {
+		h, _ := splitHostPort(addr)
+		if net.ParseIP(h) == nil {
+			name = h
+		}
+	}
+	return &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12}
+}
+
+func vkOption(addrs []string) valkey.ClientOption {
+	// valkey-go defaults (auto-pipelining, cluster auto-detect); only the address,
+	// TLS and, with -standalone, ForceSingleClient are set.
+	return valkey.ClientOption{InitAddress: addrs, TLSConfig: tlsConfigFor(addrs[0]), ForceSingleClient: *fStandalone}
+}
+
 func newValkeyGo(addrs []string) (Driver, error) {
-	// valkey-go defaults (auto-pipelining, cluster auto-detect); no options changed.
-	c, err := valkey.NewClient(valkey.ClientOption{InitAddress: addrs})
+	if *fStandalone {
+		addrs = addrs[:1]
+	}
+	c, err := valkey.NewClient(vkOption(addrs))
 	if err != nil {
 		return nil, err
 	}
@@ -55,8 +83,9 @@ func (d *vkDrv) SetEx8(ctx context.Context, ks []string, v string, ttl time.Dura
 	return d.multi(ctx, cmds)
 }
 
-// MGet uses valkey-go's cluster helper, which groups keys by slot and sends one MGET
-// per slot via DoMulti (the same split GLIDE does internally).
+// MGet uses valkey-go's MGet helper: in cluster mode it groups keys by slot and sends
+// one MGET per slot via DoMulti (the same split GLIDE does internally); on a
+// standalone client it is one MGET.
 func (d *vkDrv) MGet(ctx context.Context, ks []string) error {
 	_, err := valkey.MGet(d.c, ctx, ks)
 	return nilOK(err)
@@ -66,8 +95,12 @@ func (d *vkDrv) Del(ctx context.Context, k string) error {
 	return d.c.Do(ctx, d.c.B().Del().Key(k).Build()).Error()
 }
 
-// Del8 groups keys by hash slot and sends one DEL per slot in one DoMulti.
+// Del8 is one DEL on a standalone client; in cluster mode it groups keys by hash slot
+// and sends one DEL per slot in one DoMulti.
 func (d *vkDrv) Del8(ctx context.Context, ks []string) error {
+	if *fStandalone {
+		return d.c.Do(ctx, d.c.B().Del().Key(ks...).Build()).Error()
+	}
 	groups := map[uint16][]string{}
 	var order []uint16
 	for _, k := range ks {
@@ -114,7 +147,10 @@ func newDriver(name string, addrs []string) (Driver, error) {
 
 // prefill loads keys [0, -keys) with -value bytes using valkey-go DoMulti batches.
 func prefill(addrs []string) {
-	c, err := valkey.NewClient(valkey.ClientOption{InitAddress: addrs})
+	if *fStandalone {
+		addrs = addrs[:1]
+	}
+	c, err := valkey.NewClient(vkOption(addrs))
 	if err != nil {
 		fmt.Println("connect:", err)
 		return

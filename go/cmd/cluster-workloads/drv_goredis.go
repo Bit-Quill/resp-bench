@@ -8,25 +8,39 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// goRedisDrv drives go-redis ClusterClient with default options.
+// goRedisDrv drives a go-redis ClusterClient (default) or, with -standalone, a
+// Client connected to the first address. Options are the library defaults except
+// the address and TLS.
 type goRedisDrv struct {
-	c *redis.ClusterClient
+	c  redis.UniversalClient
+	cl *redis.ClusterClient
+	sc *redis.Client
 }
 
 func newGoRedis(addrs []string) (Driver, error) {
-	// go-redis defaults (PoolSize = 10 x GOMAXPROCS per node, RESP3); only the seeds are set.
-	c := redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs})
-	if err := c.Ping(context.Background()).Err(); err != nil {
+	d := &goRedisDrv{}
+	if *fStandalone {
+		d.sc = redis.NewClient(&redis.Options{Addr: addrs[0], TLSConfig: tlsConfigFor(addrs[0])})
+		d.c = d.sc
+	} else {
+		d.cl = redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs, TLSConfig: tlsConfigFor(addrs[0])})
+		d.c = d.cl
+	}
+	if err := d.c.Ping(context.Background()).Err(); err != nil {
 		return nil, err
 	}
-	return &goRedisDrv{c: c}, nil
+	return d, nil
 }
 
 func (d *goRedisDrv) Version() string { return "go-redis/v" + redis.Version() }
 
-// Info reports the resolved pool size (defaults are applied by NewClusterClient).
+// Info reports the resolved pool size (defaults are applied by the constructor).
 func (d *goRedisDrv) Info() map[string]any {
-	o := d.c.Options()
+	if d.sc != nil {
+		o := d.sc.Options()
+		return map[string]any{"pool_size": o.PoolSize, "min_idle_conns": o.MinIdleConns, "protocol": o.Protocol, "standalone": true}
+	}
+	o := d.cl.Options()
 	return map[string]any{"pool_size_per_node": o.PoolSize, "min_idle_conns": o.MinIdleConns, "protocol": o.Protocol}
 }
 
@@ -67,10 +81,8 @@ func (d *goRedisDrv) SetEx8(ctx context.Context, ks []string, v string, ttl time
 	return d.pipeErr(cmds, err)
 }
 
-// MGet groups keys by hash slot and sends one MGET per slot in one pipeline: go-redis
-// ClusterClient does not split a cross-slot MGET itself (it would fail with CROSSSLOT).
-// This is the same split GLIDE and the valkey-go MGet helper do.
-func (d *goRedisDrv) MGet(ctx context.Context, ks []string) error {
+// slotGroups groups keys by hash slot, in first-seen order.
+func slotGroups(ks []string) (map[uint16][]string, []uint16) {
 	groups := map[uint16][]string{}
 	var order []uint16
 	for _, k := range ks {
@@ -80,6 +92,18 @@ func (d *goRedisDrv) MGet(ctx context.Context, ks []string) error {
 		}
 		groups[s] = append(groups[s], k)
 	}
+	return groups, order
+}
+
+// MGet is one MGET on a standalone client. In cluster mode it groups keys by hash
+// slot and sends one MGET per slot in one pipeline: go-redis ClusterClient does not
+// split a cross-slot MGET itself (it would fail with CROSSSLOT). This is the same
+// split GLIDE and the valkey-go MGet helper do.
+func (d *goRedisDrv) MGet(ctx context.Context, ks []string) error {
+	if d.sc != nil {
+		return redisNilOK(d.sc.MGet(ctx, ks...).Err())
+	}
+	groups, order := slotGroups(ks)
 	if len(order) == 1 {
 		return redisNilOK(d.c.MGet(ctx, groups[order[0]]...).Err())
 	}
@@ -96,17 +120,13 @@ func (d *goRedisDrv) Del(ctx context.Context, k string) error {
 	return d.c.Del(ctx, k).Err()
 }
 
-// Del8 groups keys by hash slot and sends one DEL per slot in one pipeline.
+// Del8 is one DEL on a standalone client; in cluster mode one DEL per hash slot in
+// one pipeline.
 func (d *goRedisDrv) Del8(ctx context.Context, ks []string) error {
-	groups := map[uint16][]string{}
-	var order []uint16
-	for _, k := range ks {
-		s := keySlot(k)
-		if _, ok := groups[s]; !ok {
-			order = append(order, s)
-		}
-		groups[s] = append(groups[s], k)
+	if d.sc != nil {
+		return d.sc.Del(ctx, ks...).Err()
 	}
+	groups, order := slotGroups(ks)
 	if len(order) == 1 {
 		return d.c.Del(ctx, groups[order[0]]...).Err()
 	}

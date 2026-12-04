@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -75,7 +76,12 @@ var (
 	fPidFile  = flag.String("pidfile", "", "write our pid here once the measure window starts")
 	fWorkers  = flag.Int("prefillworkers", 64, "prefill goroutines")
 
-	fFromIntended = flag.Bool("fromintended", false, "open loop: latency from the intended start (includes scheduler lag)")
+	fTLS           = flag.Bool("tls", false, "connect with TLS (server certificate verified against the system roots)")
+	fTLSServerName = flag.String("tlsservername", "", "TLS server name to verify (default: host of the first -addrs entry when it is a DNS name)")
+	fStandalone    = flag.Bool("standalone", false, "standalone (cluster mode disabled) client against the first -addrs entry")
+	fNodeStats     = flag.Bool("nodestats", true, "read INFO from each node before and after the window (server CPU, commands)")
+	fStatsAddrs    = flag.String("statsaddrs", "", "nodes for -nodestats (default: -addrs)")
+	fFromIntended  = flag.Bool("fromintended", false, "open loop: latency from the intended start (includes scheduler lag)")
 )
 
 type opStats struct {
@@ -231,7 +237,13 @@ func threadDelta(a, b map[string]threadCPU, secs float64) ([]threadOut, map[stri
 
 func info(addr, section string) map[string]string {
 	out := map[string]string{}
-	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	var c net.Conn
+	var err error
+	if *fTLS {
+		c, err = tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, tlsConfigFor(strings.Split(*fAddrs, ",")[0]))
+	} else {
+		c, err = net.DialTimeout("tcp", addr, 2*time.Second)
+	}
 	if err != nil {
 		return out
 	}
@@ -275,6 +287,9 @@ type nodeSnap struct {
 
 func snapNodes(addrs []string) map[string]nodeSnap {
 	out := map[string]nodeSnap{}
+	if !*fNodeStats {
+		return out
+	}
 	for _, a := range addrs {
 		m := info(a, "everything")
 		u, _ := strconv.ParseFloat(m["used_cpu_user"], 64)
@@ -294,6 +309,9 @@ type nodeOut struct {
 
 func nodeDelta(addrs []string, a, b map[string]nodeSnap, secs float64, withKeys bool) []nodeOut {
 	var out []nodeOut
+	if !*fNodeStats {
+		return out
+	}
 	for _, ad := range addrs {
 		n := nodeOut{Addr: ad, Cores: (b[ad].cpu - a[ad].cpu) / secs, CmdsSec: float64(b[ad].cmds-a[ad].cmds) / secs}
 		if withKeys {
@@ -349,6 +367,10 @@ type result struct {
 	NumThreads   int                `json:"num_threads"`
 	Nodes        []nodeOut          `json:"server_nodes"`
 	Started      string             `json:"started_utc"`
+	WindowStart  string             `json:"window_start_utc"`
+	WindowEnd    string             `json:"window_end_utc"`
+	TLS          bool               `json:"tls"`
+	Topology     string             `json:"topology"`
 	Host         string             `json:"host"`
 	Cpuset       string             `json:"cpuset"`
 	DriverInfo   map[string]any     `json:"driver_info,omitempty"`
@@ -359,6 +381,13 @@ type infoer interface{ Info() map[string]any }
 func main() {
 	flag.Parse()
 	addrs := strings.Split(*fAddrs, ",")
+	statsAddrs := addrs
+	if *fStandalone {
+		statsAddrs = addrs[:1]
+	}
+	if *fStatsAddrs != "" {
+		statsAddrs = strings.Split(*fStatsAddrs, ",")
+	}
 	if *fBlock > 0 {
 		runtime.SetBlockProfileRate(*fBlock)
 	}
@@ -408,7 +437,7 @@ func main() {
 		nodes map[string]nodeSnap
 	}
 	begin := func() mark {
-		return mark{t: time.Now(), ru: rusageUs(), th: threadTicks(), nodes: snapNodes(addrs)}
+		return mark{t: time.Now(), ru: rusageUs(), th: threadTicks(), nodes: snapNodes(statsAddrs)}
 	}
 	var m0, m1 mark
 	var allOps []*opStats
@@ -589,7 +618,7 @@ func main() {
 	}
 	res.Threads, res.ThreadsComm = threadDelta(m0.th, m1.th, secs)
 	res.NumThreads = len(m1.th)
-	res.Nodes = nodeDelta(addrs, m0.nodes, m1.nodes, secs, *fMode == "smoke")
+	res.Nodes = nodeDelta(statsAddrs, m0.nodes, m1.nodes, secs, *fMode == "smoke")
 	if *fProfDir != "" {
 		_ = os.MkdirAll(*fProfDir, 0o755)
 		for _, p := range []string{"block", "mutex", "goroutine"} {
@@ -600,6 +629,12 @@ func main() {
 		}
 	}
 	res.PeakRSSKiB = peakRSS()
+	const msUTC = "2006-01-02T15:04:05.000Z"
+	res.WindowStart, res.WindowEnd = m0.t.UTC().Format(msUTC), m1.t.UTC().Format(msUTC)
+	res.TLS, res.Topology = *fTLS, "cluster"
+	if *fStandalone {
+		res.Topology = "standalone"
+	}
 	if *fMode == "open" {
 		res.Mix = fmt.Sprintf("%s (mget %d keys, value %d B)", *fMix, *fMgetKeys, *fValSize)
 	}
