@@ -655,3 +655,10 @@ build-all: java-build ruby-build csharp-build node-build python-build
 test-all: java-test ruby-test csharp-test node-test python-test
 
 clean-all: java-clean ruby-clean csharp-clean node-clean python-clean clean
+
+# Go cluster-workloads binary against one GLIDE Go release, e.g.
+#   make go-cluster-workloads GLIDE_VERSION=v2.5.3
+GLIDE_VERSION ?=
+.PHONY: go-cluster-workloads
+go-cluster-workloads:
+	go/scripts/build-cluster-workloads.sh $(GLIDE_VERSION) $(if $(GLIDE_VERSION),go/bin/cluster-workloads-$(GLIDE_VERSION))
