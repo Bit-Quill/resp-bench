@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/valkey-io/valkey-glide/go/v2 v2.7.0-rc1
+	github.com/valkey-io/valkey-go v1.0.80
 )
 
 require (
