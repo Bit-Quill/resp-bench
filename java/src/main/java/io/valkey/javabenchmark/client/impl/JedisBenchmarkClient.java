@@ -36,7 +36,7 @@ public class JedisBenchmarkClient implements BenchmarkClient {
 
     private static final Logger logger = LoggerFactory.getLogger(JedisBenchmarkClient.class);
 
-    private JedisPooled jedis;
+    private RedisClient jedis;
     private JedisCluster jedisCluster;
     private boolean isClusterMode;
     private boolean connected;
@@ -91,7 +91,7 @@ public class JedisBenchmarkClient implements BenchmarkClient {
                 jedisCluster = new JedisCluster(Collections.singleton(hostAndPort), clientConfig);
             } else {
                 HostAndPort hostAndPort = new HostAndPort(host, port);
-                jedis = new JedisPooled(hostAndPort, clientConfig);
+                jedis = RedisClient.builder().hostAndPort(hostAndPort).clientConfig(clientConfig).build();
             }
             
             // Test connection
