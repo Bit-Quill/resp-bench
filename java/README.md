@@ -107,6 +107,12 @@ make java-integration-test
 | `get` | GET key |
 | `set` | SET key value |
 
+## Cluster fan-out harness
+
+[`fanout/`](fanout/README.md) is a separate module that compares GLIDE, Lettuce, Jedis and Redisson
+on cluster fan-out requests (N GETs across all slots per request, open or closed loop), one jar per
+client and version, with TLS and standalone modes. See [fanout/README.md](fanout/README.md).
+
 ## Architecture
 
 ```
