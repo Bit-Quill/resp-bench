@@ -2,10 +2,13 @@
 <!--
   Cluster fanout harness: GLIDE Java vs Lettuce, Jedis, Redisson. One fat jar per client and version,
   built with only that client on the classpath (the core reads server INFO over a plain socket):
-    mvn -q -Dclient=glide    -Dclient.version=v2.7.0-rc1     package
-    mvn -q -Dclient=lettuce  -Dclient.version=7.9.0.RELEASE  package
-    mvn -q -Dclient=jedis    -Dclient.version=8.1.0          package
-    mvn -q -Dclient=redisson -Dclient.version=4.8.0          package
+    mvn -q package                                              (GLIDE, valkey-glide.version)
+    mvn -q -Dclient=glide    -Dvalkey-glide.version=2.5.3      package
+    mvn -q -Dclient=lettuce  -Dlettuce.version=7.9.0.RELEASE   package
+    mvn -q -Dclient=jedis    -Djedis.version=8.1.0             package
+    mvn -q -Dclient=redisson -Dredisson.version=4.8.0          package
+  The version properties and defaults are the same as in ../pom.xml. -Dclient.version=<v> overrides
+  the selected client's version directly (scripts/build-jars.sh uses it).
   Prefill (SET k:0..k:N-1) runs from a lettuce jar with the prefill flag (add tls / standalone as needed).
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
@@ -21,7 +24,13 @@
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <client>glide</client>
-        <client.version>v2.7.0-rc1</client.version>
+        <!-- Driver versions: same properties and defaults as ../pom.xml -->
+        <valkey-glide.version>v2.7.0-rc1</valkey-glide.version>
+        <lettuce.version>7.9.0.RELEASE</lettuce.version>
+        <jedis.version>8.1.0</jedis.version>
+        <redisson.version>4.8.0</redisson.version>
+        <!-- version of the selected client; each profile sets it from its property -->
+        <client.version>${valkey-glide.version}</client.version>
         <engine.class>GlideEngine</engine.class>
         <glide.classifier>linux-x86_64</glide.classifier>
         <hdrhistogram.version>2.2.2</hdrhistogram.version>
@@ -44,7 +53,21 @@
         <profile>
             <id>glide</id>
             <activation><property><name>client</name><value>glide</value></property></activation>
-            <properties><engine.class>GlideEngine</engine.class></properties>
+            <properties><engine.class>GlideEngine</engine.class><client.version>${valkey-glide.version}</client.version></properties>
+            <dependencies>
+                <dependency>
+                    <groupId>io.valkey</groupId>
+                    <artifactId>valkey-glide</artifactId>
+                    <version>${client.version}</version>
+                    <classifier>${glide.classifier}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <!-- no -Dclient: build the GLIDE jar -->
+            <id>glide-default</id>
+            <activation><property><name>!client</name></property></activation>
+            <properties><engine.class>GlideEngine</engine.class><client.version>${valkey-glide.version}</client.version></properties>
             <dependencies>
                 <dependency>
                     <groupId>io.valkey</groupId>
@@ -57,7 +80,7 @@
         <profile>
             <id>lettuce</id>
             <activation><property><name>client</name><value>lettuce</value></property></activation>
-            <properties><engine.class>LettuceEngine</engine.class></properties>
+            <properties><engine.class>LettuceEngine</engine.class><client.version>${lettuce.version}</client.version></properties>
             <dependencies>
                 <dependency>
                     <groupId>io.lettuce</groupId>
@@ -69,7 +92,7 @@
         <profile>
             <id>jedis</id>
             <activation><property><name>client</name><value>jedis</value></property></activation>
-            <properties><engine.class>JedisEngine</engine.class></properties>
+            <properties><engine.class>JedisEngine</engine.class><client.version>${jedis.version}</client.version></properties>
             <dependencies>
                 <dependency>
                     <groupId>redis.clients</groupId>
@@ -81,7 +104,7 @@
         <profile>
             <id>redisson</id>
             <activation><property><name>client</name><value>redisson</value></property></activation>
-            <properties><engine.class>RedissonEngine</engine.class></properties>
+            <properties><engine.class>RedissonEngine</engine.class><client.version>${redisson.version}</client.version></properties>
             <dependencies>
                 <dependency>
                     <groupId>org.redisson</groupId>
