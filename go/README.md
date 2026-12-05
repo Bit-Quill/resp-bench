@@ -158,3 +158,74 @@ register it in `internal/client/factory.go`, and time each call yourself (mirror
   created serially), after which all concurrent callers only read the settled
   value. This is why `go test -race` is clean. If GLIDE fixes the singleton, the
   `glideOtelOnce` workaround in `internal/client/glide.go` can be removed.
+
+## Cluster workloads (`cmd/cluster-workloads`)
+
+A separate command for cluster-shaped workloads that the NDJSON engine does not
+model: cross-slot `MGET`, `DEL` of several keys, 8-command pipelines and an
+open-loop mix, driven with GLIDE Go, valkey-go or go-redis against a cluster
+(default) or a standalone server (`-standalone`). Each run prints one JSON object:
+calls/s, server commands/s, errors with the first error per operation, HDR
+percentiles (p50 to p99.99, max, mean and a 32-point distribution) overall and per
+operation, process CPU (rusage) as cores and microseconds per call, CPU per thread,
+peak RSS, per-node server CPU from `INFO`, and the UTC start and end of the
+measured window (to the millisecond).
+
+| Flag | Meaning |
+|---|---|
+| `-driver glide\|valkeygo\|goredis` | client library (library defaults; go-redis and valkey-go cross-slot MGET/DEL are split by slot, GLIDE splits them in its core) |
+| `-addrs h:p,...` | seeds (cluster) or the server (standalone) |
+| `-mode prefill\|closed\|open\|smoke` | load keys, closed loop, open loop, short closed run with key distribution |
+| `-conc N -getratio F` | closed loop: N goroutines, each a single-key GET (fraction F) or SET |
+| `-rate R -mix set=1,setex8=1,mget=1,del8=1 -mgetkeys 8` | open loop: R calls/s over the weighted mix (`set`, `get`, `setex8` = 8 x SET EX 300 in one pipeline, `mget`, `del`, `del8`, `pipe8` = 8 x GET) |
+| `-keys N -prefix P -value B` | keyspace, key prefix and value size |
+| `-warmup D -duration D` | warm-up and measured window |
+| `-clients K` | K client instances used round-robin (default 1 shared client) |
+| `-tls` / `-tlsservername` | TLS with certificate verification; the expected name defaults to the seed's host |
+| `-standalone` | standalone client of each library (cluster mode disabled) |
+| `-nodestats` / `-statsaddrs` | per-node INFO probe on or off, and which nodes |
+
+### Build against a GLIDE Go release
+
+The binary links the GLIDE version given at build time; valkey-go and go-redis
+come from `go/go.mod`.
+
+```bash
+make go-cluster-workloads                          # GLIDE version from go/go.mod -> go/bin/cluster-workloads-<version>
+make go-cluster-workloads GLIDE_VERSION=v2.5.3     # -> go/bin/cluster-workloads-v2.5.3
+make go-cluster-workloads GLIDE_VERSION=v2.6.1
+make go-cluster-workloads GLIDE_VERSION=v2.7.0-rc1
+```
+
+Each build writes `<binary>.versions` with the module checksums (`go.sum` lines).
+
+### Reproduce the comparison
+
+Pin the load process like a 12-core pod and keep monitoring off those cores:
+
+```bash
+B=go/bin/cluster-workloads-v2.7.0-rc1
+SEEDS=10.0.0.10:7000,10.0.0.10:7001,10.0.0.10:7002,10.0.0.10:7003,10.0.0.10:7004
+# prefill: 1M x 256 B for the closed loop, 1M x 1 KiB for the open loop
+$B -mode prefill -addrs $SEEDS -prefix k2: -value 256  -keys 1000000
+$B -mode prefill -addrs $SEEDS -prefix k1: -value 1024 -keys 1000000
+# closed loop, 90:10 GET:SET, 256 B, at 11 / 23 / 91 / 366 goroutines
+GOMAXPROCS=12 taskset -c 0-11 $B -driver glide -addrs $SEEDS -mode closed -conc 366 -getratio 0.9 \
+  -prefix k2: -value 256 -keys 1000000 -warmup 60s -duration 120s
+# open loop at 857 / 2857 / 7143 calls/s, 1 KiB values
+GOMAXPROCS=12 taskset -c 0-11 $B -driver valkeygo -addrs $SEEDS -mode open -rate 7143 \
+  -mix set=1,setex8=1,mget=1,del8=1 -mgetkeys 8 -prefix k1: -value 1024 -keys 1000000 -warmup 60s -duration 120s
+```
+
+Run every driver with the same flags (`-driver glide|valkeygo|goredis`; GLIDE with
+each version's binary), at least two rounds, alternating the driver order per round.
+
+Managed services with TLS: add `-tls`. For a cluster, pass the configuration
+endpoint as the only seed and the primaries to `-statsaddrs` if per-node CPU from
+INFO is wanted. For cluster mode disabled, add `-standalone` and pass the primary
+endpoint:
+
+```bash
+$B -driver goredis -addrs clustercfg.example.cache.amazonaws.com:6379 -tls -mode closed -conc 91 ...
+$B -driver glide -addrs primary.example.cache.amazonaws.com:6379 -tls -standalone -mode open -rate 2857 ...
+```
