@@ -43,6 +43,11 @@ RUN_MODES = {
         "instance_type": "c5.metal",
         "runtime_cap_minutes": 180,
     },
+    "stability": {
+        "matrix": "soak-ruby",
+        "instance_type": "m5.2xlarge",
+        "runtime_cap_minutes": 780,
+    },
 }
 
 GEM_VERSION_PATTERN = re.compile(r"^(\d+\.\d+\.\d+)(?:\.pre\.(rc\d+))?$")

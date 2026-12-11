@@ -97,7 +97,7 @@ def metadata_read(s3_stub, document=None):
     [
         ({"gem_version": "1.2.0-rc1"}, "gem_version"),
         ({"gem_version": ""}, "gem_version"),
-        ({"mode": "stability"}, "mode"),
+        ({"mode": "soak"}, "mode"),
         ({"prefix": "Bad_Prefix"}, "prefix"),
         ({"prefix": "x" * 21}, "prefix"),
     ],
@@ -239,3 +239,43 @@ def test_status_rejects_unknown_run(dispatcher, clients):
 
 def test_status_rejects_malformed_run_id(dispatcher):
     assert "malformed" in handler.handle(dispatcher, {"operation": "status", "run_id": "../x"})["error"]
+
+
+@pytest.mark.parametrize(
+    "mode, matrix, instance_type, runtime_cap",
+    [
+        ("performance-smoke", "ruby-glide-version-smoke", "m5.large", "60"),
+        ("performance", "perf-ruby", "c5.metal", "180"),
+        ("stability", "soak-ruby", "m5.2xlarge", "780"),
+    ],
+)
+def test_mode_selects_matrix_instance_and_cap(dispatcher, clients, monkeypatch, mode, matrix, instance_type, runtime_cap):
+    _, _, cloudformation_stub, s3_stub = clients
+    monkeypatch.setattr(handler.secrets, "choice", lambda alphabet: "a")
+    run_id = f"ruby-{mode}-20261211-010203-aaaaaa"
+    record_written(s3_stub)
+    expected_parameters = {
+        "JobId": run_id,
+        "MatrixName": matrix,
+        "InstanceType": instance_type,
+        "RepoTag": "main",
+        "RepoUrl": "https://github.com/Bit-Quill/resp-bench.git",
+        "RuntimeCapMinutes": runtime_cap,
+        "S3Bucket": BUCKET,
+        "RubyClientVersion": "1.2.0.pre.rc1",
+        "ResultsPrefix": f"runs/ruby/1.2.0/rc/1.2.0-rc1/{run_id}",
+    }
+    cloudformation_stub.add_response(
+        "create_stack",
+        {"StackId": "stack-id"},
+        {
+            "StackName": f"resp-bench-{run_id}",
+            "TemplateBody": ANY,
+            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in expected_parameters.items()],
+            "Capabilities": ANY,
+            "RoleARN": ANY,
+            "Tags": ANY,
+        },
+    )
+
+    assert handler.handle(dispatcher, {**SMOKE_EVENT, "mode": mode})["state"] == "DISPATCHED"

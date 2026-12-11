@@ -10,6 +10,7 @@ Invocation is IAM-authenticated through the `live` alias. There is no function U
 | --- | --- | --- | --- |
 | `performance-smoke` | `ruby-glide-version-smoke` | `m5.large` | 60 min |
 | `performance` | `perf-ruby` | `c5.metal` | 180 min |
+| `stability` | `soak-ruby` (12-hour memory soak) | `m5.2xlarge` | 780 min |
 
 ## Operations
 
