@@ -61,7 +61,7 @@ The script deploys from a temporary worktree of the given revision with the call
 
 ## GitHub Actions role
 
-[`github-role.yaml`](github-role.yaml) creates an OIDC role (default name `ValkeyGLIDETesting`) whose only permission is `lambda:InvokeFunction` on the `live` alias. `GitHubSubjects` lists the OIDC `sub` patterns allowed to assume it.
+[`github-role.yaml`](github-role.yaml) creates an OIDC role (default name `ValkeyGlideRespBench`) whose only permission is `lambda:InvokeFunction` on the `live` alias. `GitHubSubjects` lists the OIDC `sub` patterns allowed to assume it.
 
 ```bash
 aws cloudformation deploy --region us-east-1 --stack-name resp-bench-dispatcher-github-role \
