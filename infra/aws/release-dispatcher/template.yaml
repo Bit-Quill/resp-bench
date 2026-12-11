@@ -34,16 +34,6 @@ Parameters:
     AllowedPattern: "^[0-9a-f]{40}$"
     Description: Dispatcher source commit; recorded on the published Lambda version.
 
-  InvokerPrincipalArn:
-    Type: String
-    Default: ""
-    Description: >-
-      Optional IAM role ARN allowed to invoke the `live` alias. Same-account
-      principals may instead be granted lambda:InvokeFunction on the alias ARN.
-
-Conditions:
-  HasInvoker: !Not [!Equals [!Ref InvokerPrincipalArn, ""]]
-
 Resources:
 
   # Role CloudFormation assumes to create, roll back and delete benchmark
@@ -195,14 +185,6 @@ Resources:
       Name: live
       FunctionName: !Ref DispatcherFunction
       FunctionVersion: !GetAtt DispatcherVersion.Version
-
-  InvokerPermission:
-    Type: AWS::Lambda::Permission
-    Condition: HasInvoker
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref DispatcherAlias
-      Principal: !Ref InvokerPrincipalArn
 
 Outputs:
 

@@ -3,13 +3,12 @@
 #
 # Usage:
 #   infra/aws/release-dispatcher/deploy.sh [--ref <git-ref>] [--resp-bench-ref <branch|tag>]
-#       [--bucket <name>] [--stack-name <name>] [--invoker-principal <role-arn>] [--dry-run]
+#       [--bucket <name>] [--stack-name <name>] [--dry-run]
 #
 #   --ref                dispatcher revision to deploy (default: origin/main)
 #   --resp-bench-ref     branch or tag benchmark instances clone (default: main)
 #   --bucket             existing private results bucket (default: valkey-glide-resp-bench)
 #   --stack-name         dispatcher stack (default: resp-bench-release-dispatcher)
-#   --invoker-principal  optional role ARN granted invoke on the `live` alias
 #   --dry-run            make no AWS calls; print the resolved revision and commands
 #
 # Uses the AWS credentials of the caller's current session. It never reads or
@@ -24,7 +23,6 @@ REF="origin/main"
 RESP_BENCH_REF="main"
 BUCKET="valkey-glide-resp-bench"
 STACK_NAME="resp-bench-release-dispatcher"
-INVOKER_PRINCIPAL=""
 DRY_RUN=0
 WORKTREE_DIR=""
 PACKAGE_CMD=()
@@ -48,7 +46,6 @@ parse_args() {
       --resp-bench-ref)    require_value "$1" "$#"; RESP_BENCH_REF="$2"; shift 2 ;;
       --bucket)            require_value "$1" "$#"; BUCKET="$2"; shift 2 ;;
       --stack-name)        require_value "$1" "$#"; STACK_NAME="$2"; shift 2 ;;
-      --invoker-principal) require_value "$1" "$#"; INVOKER_PRINCIPAL="$2"; shift 2 ;;
       --dry-run)           DRY_RUN=1; shift ;;
       -h|--help)           usage; exit 0 ;;
       *) die "unknown flag: $1" ;;
@@ -87,7 +84,6 @@ build_commands() {
       "ResultsBucket=${BUCKET}"
       "RespBenchRef=${RESP_BENCH_REF}"
       "ImplementationRevision=${revision}"
-      "InvokerPrincipalArn=${INVOKER_PRINCIPAL}"
   )
 }
 
