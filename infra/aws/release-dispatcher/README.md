@@ -1,6 +1,6 @@
 # Release dispatcher
 
-A private Lambda that launches resp-bench for a published `valkey-glide-rb` RC. It creates one stack from [`benchmark.yaml`](../benchmark.yaml) per RC, run mode and attempt, with the same parameters `bench-aws.sh deploy` passes, and returns without waiting. The instance clones `RespBenchRef`, provisions, signals readiness, runs the matrix, uploads results and terminates itself, exactly as in a manual run.
+A private Lambda that launches a resp-bench run for a published `valkey-glide-rb` version. Every dispatch creates a new stack from [`benchmark.yaml`](../benchmark.yaml) with the same parameters `bench-aws.sh deploy` passes, and returns without waiting. The instance clones `RespBenchRef`, provisions, signals readiness, runs the matrix, uploads results and terminates itself, exactly as in a manual run.
 
 Invocation is IAM-authenticated through the `live` alias. There is no function URL.
 
@@ -15,21 +15,25 @@ Invocation is IAM-authenticated through the `live` alias. There is no function U
 
 ```bash
 aws lambda invoke --region us-east-1 --function-name <alias-arn> \
-  --cli-binary-format raw-in-base64-out --payload '{
-    "operation": "dispatch",
-    "rc_tag": "v1.2.0-rc1",
-    "commit_sha": "<40-hex release commit>",
-    "gem_version": "1.2.0.pre.rc1",
-    "mode": "performance-smoke"
-  }' out.json
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "performance-smoke"}' out.json
 
 aws lambda invoke --region us-east-1 --function-name <alias-arn> \
   --cli-binary-format raw-in-base64-out \
-  --payload '{"operation": "status", "request_id": "<request_id>"}' out.json
+  --payload '{"operation": "status", "run_id": "<run_id>"}' out.json
 ```
 
-- `dispatch` returns `{request_id, state}`. A repeated dispatch for the same RC and mode returns the existing request with `"existing": true` and creates no stack. Pass `"attempt": 2` (and so on) to retry with a new stack.
-- `status` returns one of:
+`dispatch` takes these fields:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `gem_version` | yes | Exact published RubyGems version, `X.Y.Z` or `X.Y.Z.pre.rcN` |
+| `mode` | yes | A run mode from the table above |
+| `prefix` | no | Up to 20 lowercase letters, digits or hyphens, added to the run ID |
+
+Each dispatch starts a new run with the ID `ruby-[prefix-]<mode>-YYYYMMDD-HHMMSS-<6 random>`, and returns `{run_id, state, results_prefix}`. The stack is `resp-bench-<run_id>`, and results land under `results_prefix` in the bucket, using the same version layout as `bench-aws.sh`.
+
+`status` returns the same fields with one of these states:
 
 | State | Meaning |
 | --- | --- |
@@ -42,9 +46,9 @@ aws lambda invoke --region us-east-1 --function-name <alias-arn> \
 
 Validation errors return `{"error": "..."}`.
 
-## Private activity record
+## Run record
 
-`s3://<bucket>/dispatcher/requests/<request_id>.json` maps the request to its RC, commit, gem, mode, attempt, job ID, stack name and results prefix. Use it to find the report (`<results_prefix>/report.html`) and the stack to clean up.
+`s3://<bucket>/dispatcher/runs/<run_id>.json` records each run's gem version, mode, stack name, results prefix, resp-bench ref and dispatch time. `status` uses it to find results after the stack shell is deleted.
 
 ## Deploy
 

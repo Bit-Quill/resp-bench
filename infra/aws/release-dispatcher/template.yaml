@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 
 Description: >-
   resp-bench release dispatcher. A private, IAM-invoked Lambda (alias `live`)
-  that creates one benchmark stack per Ruby RC and run mode from the bundled
+  that creates a new benchmark stack per dispatch from the bundled
   infra/aws/benchmark.yaml, and reports its normalized state. Deploy with
   infra/aws/release-dispatcher/deploy.sh.
 
@@ -13,7 +13,7 @@ Parameters:
     Default: valkey-glide-resp-bench
     Description: >-
       Existing private bucket. Benchmarks write runs/*; the dispatcher keeps its
-      activity records under dispatcher/requests/ and artifacts under
+      run records under dispatcher/runs/ and artifacts under
       dispatcher/artifacts/.
 
   RespBenchRef:
@@ -147,7 +147,7 @@ Resources:
                 Action:
                   - s3:GetObject
                   - s3:PutObject
-                Resource: !Sub "arn:aws:s3:::${ResultsBucket}/dispatcher/requests/*"
+                Resource: !Sub "arn:aws:s3:::${ResultsBucket}/dispatcher/runs/*"
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub "arn:aws:s3:::${ResultsBucket}/runs/ruby/*/run-metadata.json"
@@ -158,7 +158,7 @@ Resources:
                 Condition:
                   StringLike:
                     s3:prefix:
-                      - dispatcher/requests/*
+                      - dispatcher/runs/*
                       - runs/ruby/*
 
   DispatcherFunction:

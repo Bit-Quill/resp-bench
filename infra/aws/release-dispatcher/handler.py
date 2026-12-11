@@ -1,29 +1,29 @@
-"""Release dispatcher Lambda: launches resp-bench for a published valkey-glide-rb RC.
+"""Release dispatcher Lambda: launches a resp-bench run for a published valkey-glide-rb version.
 
 Operations (the Lambda event's ``operation`` field):
 
 ``dispatch``
-    Input: ``rc_tag`` (``vX.Y.Z-rcN``), ``commit_sha`` (40 hex), ``gem_version``
-    (``X.Y.Z.pre.rcN``, matching the tag), ``mode`` (a key of ``RUN_MODES``),
-    optional ``attempt`` (default 1). Creates the benchmark CloudFormation stack
-    from the bundled ``benchmark.yaml`` and returns without waiting. The stack
-    name is derived from RC, mode and attempt, so a repeated dispatch returns the
-    existing request; a higher ``attempt`` is an explicit retry.
+    Input: ``gem_version`` (``X.Y.Z`` or ``X.Y.Z.pre.rcN``), ``mode`` (a key of
+    ``RUN_MODES``) and optional ``prefix`` (a short label for the run ID).
+    Creates a new benchmark CloudFormation stack from the bundled
+    ``benchmark.yaml`` and returns without waiting. Every dispatch is a new,
+    uniquely named run.
 
 ``status``
-    Input: ``request_id``. Returns the normalized state.
+    Input: ``run_id``. Returns the normalized state.
 
-Responses carry only ``request_id``, ``state`` and optional ``failure_stage`` /
-``error`` fields. Internal identifiers stay in the private activity record at
-``s3://<bucket>/dispatcher/requests/<request_id>.json``.
+Each run has a record at ``s3://<bucket>/dispatcher/runs/<run_id>.json`` with its
+gem version, mode, stack name and results prefix.
 """
 
 import json
 import logging
 import os
 import re
-import uuid
+import secrets
+import string
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
@@ -45,13 +45,12 @@ RUN_MODES = {
     },
 }
 
-RC_TAG_PATTERN = re.compile(r"^v(\d+\.\d+\.\d+)-rc(\d+)$")
-GEM_VERSION_PATTERN = re.compile(r"^(\d+\.\d+\.\d+)\.pre\.rc(\d+)$")
-COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
-REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
-MAX_ATTEMPT = 99
+GEM_VERSION_PATTERN = re.compile(r"^(\d+\.\d+\.\d+)(?:\.pre\.(rc\d+))?$")
+PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+RUN_ID_PATTERN = re.compile(r"^ruby-[a-z0-9-]+-\d{8}-\d{6}-[a-z0-9]{6}$")
+RANDOM_ALPHABET = string.ascii_lowercase + string.digits
 
-RECORD_PREFIX = "dispatcher/requests"
+RECORD_PREFIX = "dispatcher/runs"
 STACK_NAME_PREFIX = "resp-bench-"
 
 DISPATCHED = "DISPATCHED"
@@ -66,7 +65,7 @@ READY_STACK_STATES = {"CREATE_COMPLETE"}
 
 
 class ValidationError(Exception):
-    """Raised when a request is malformed or conflicts with an existing attempt."""
+    """Raised when a request is malformed."""
 
 
 @dataclass(frozen=True)
@@ -93,57 +92,46 @@ class DispatcherConfig:
 
 
 @dataclass(frozen=True)
-class ActivityRecord:
-    """Private record linking an opaque request ID to its benchmark stack."""
+class RunRecord:
+    """Record linking a run ID to its benchmark stack and results."""
 
-    request_id: str
-    rc_tag: str
-    commit_sha: str
+    run_id: str
     gem_version: str
     mode: str
-    attempt: int
-    job_id: str
     stack_name: str
     results_prefix: str
     resp_bench_ref: str
+    dispatched_at: str
     dispatch_state: str = DISPATCHED
 
 
 def validate_dispatch(event):
-    """Validate a dispatch event and return ``(rc_tag, commit_sha, gem_version, mode, attempt)``."""
-    rc_tag = str(event.get("rc_tag", ""))
-    commit_sha = str(event.get("commit_sha", ""))
+    """Validate a dispatch event and return ``(gem_version, mode, prefix)``."""
     gem_version = str(event.get("gem_version", ""))
     mode = str(event.get("mode", ""))
-    attempt = event.get("attempt", 1)
-
-    rc_match = RC_TAG_PATTERN.match(rc_tag)
-    gem_match = GEM_VERSION_PATTERN.match(gem_version)
-    if not rc_match:
-        raise ValidationError("rc_tag must look like vX.Y.Z-rcN")
-    if not gem_match:
-        raise ValidationError("gem_version must look like X.Y.Z.pre.rcN")
-    if rc_match.groups() != gem_match.groups():
-        raise ValidationError("gem_version does not match rc_tag")
-    if not COMMIT_SHA_PATTERN.match(commit_sha):
-        raise ValidationError("commit_sha must be 40 lowercase hex characters")
+    prefix = str(event.get("prefix", ""))
+    if not GEM_VERSION_PATTERN.match(gem_version):
+        raise ValidationError("gem_version must look like X.Y.Z or X.Y.Z.pre.rcN")
     if mode not in RUN_MODES:
         raise ValidationError(f"mode must be one of {sorted(RUN_MODES)}")
-    if not isinstance(attempt, int) or isinstance(attempt, bool) or not 1 <= attempt <= MAX_ATTEMPT:
-        raise ValidationError(f"attempt must be an integer from 1 to {MAX_ATTEMPT}")
-    return rc_tag, commit_sha, gem_version, mode, attempt
+    if prefix and not PREFIX_PATTERN.match(prefix):
+        raise ValidationError("prefix must be 1-20 lowercase letters, digits or hyphens")
+    return gem_version, mode, prefix
 
 
-def benchmark_job_id(gem_version, mode, attempt):
-    """Return the stable job ID for one RC, mode and attempt."""
-    base_version, rc_number = GEM_VERSION_PATTERN.match(gem_version).groups()
-    return f"ruby-{base_version.replace('.', '-')}-rc{rc_number}-{mode}-a{attempt}"
+def new_run_id(mode, prefix, now):
+    """Return a unique run ID: ``ruby-[prefix-]<mode>-YYYYMMDD-HHMMSS-<6 random>``."""
+    label = f"{prefix}-{mode}" if prefix else mode
+    suffix = "".join(secrets.choice(RANDOM_ALPHABET) for _ in range(6))
+    return f"ruby-{label}-{now:%Y%m%d-%H%M%S}-{suffix}"
 
 
-def results_prefix(gem_version, job_id):
-    """Return the S3 results prefix, matching bench-aws.sh's prerelease layout."""
-    base_version, rc_number = GEM_VERSION_PATTERN.match(gem_version).groups()
-    return f"runs/ruby/{base_version}/rc/{base_version}-rc{rc_number}/{job_id}"
+def results_prefix(gem_version, run_id):
+    """Return the S3 results prefix, matching bench-aws.sh's version layout."""
+    base_version, prerelease = GEM_VERSION_PATTERN.match(gem_version).groups()
+    if prerelease:
+        return f"runs/ruby/{base_version}/rc/{base_version}-{prerelease}/{run_id}"
+    return f"runs/ruby/{base_version}/release/{run_id}"
 
 
 def normalize_state(stack_status, run_metadata):
@@ -171,74 +159,50 @@ def completion_state(run_metadata):
 class Dispatcher:
     """Starts benchmark stacks and reports their normalized state."""
 
-    def __init__(self, config, cloudformation, s3):
+    def __init__(self, config, cloudformation, s3, clock=lambda: datetime.now(timezone.utc)):
         self.config = config
         self.cloudformation = cloudformation
         self.s3 = s3
+        self.clock = clock
 
     def dispatch(self, event):
-        """Create the benchmark stack for a validated request, or return the existing one."""
-        rc_tag, commit_sha, gem_version, mode, attempt = validate_dispatch(event)
-        job_id = benchmark_job_id(gem_version, mode, attempt)
-        stack_name = f"{STACK_NAME_PREFIX}{job_id}"
-
-        existing = self._existing_request(stack_name, commit_sha)
-        if existing:
-            return existing
-
-        record = ActivityRecord(
-            request_id=uuid.uuid4().hex,
-            rc_tag=rc_tag,
-            commit_sha=commit_sha,
+        """Create a new benchmark stack for the requested gem version and mode."""
+        gem_version, mode, prefix = validate_dispatch(event)
+        now = self.clock()
+        run_id = new_run_id(mode, prefix, now)
+        record = RunRecord(
+            run_id=run_id,
             gem_version=gem_version,
             mode=mode,
-            attempt=attempt,
-            job_id=job_id,
-            stack_name=stack_name,
-            results_prefix=results_prefix(gem_version, job_id),
+            stack_name=f"{STACK_NAME_PREFIX}{run_id}",
+            results_prefix=results_prefix(gem_version, run_id),
             resp_bench_ref=self.config.resp_bench_ref,
+            dispatched_at=now.isoformat(timespec="seconds"),
         )
         self._write_record(record)
         return self._create_stack(record)
 
     def status(self, event):
-        """Return the normalized state for a request ID."""
-        request_id = str(event.get("request_id", ""))
-        if not REQUEST_ID_PATTERN.match(request_id):
-            raise ValidationError("request_id is malformed")
-        record = self._read_record(request_id)
+        """Return the normalized state for a run ID."""
+        run_id = str(event.get("run_id", ""))
+        if not RUN_ID_PATTERN.match(run_id):
+            raise ValidationError("run_id is malformed")
+        record = self._read_record(run_id)
         if record is None:
-            raise ValidationError("unknown request_id")
+            raise ValidationError("unknown run_id")
         if record.dispatch_state == DISPATCH_FAILED:
-            return response(request_id, DISPATCH_FAILED)
-        return self._current_state(record, self._describe_stack(record.stack_name))
+            return response(record, DISPATCH_FAILED)
 
-    def _current_state(self, record, stack):
+        stack = self._describe_stack(record.stack_name)
         stack_status = stack["StackStatus"] if stack else None
         run_metadata = self._read_json(f"{record.results_prefix}/run-metadata.json")
         state, failure_stage = normalize_state(stack_status, run_metadata)
-        return response(record.request_id, state, failure_stage)
-
-    def _existing_request(self, stack_name, commit_sha):
-        stack = self._describe_stack(stack_name)
-        if stack is None:
-            return None
-        return self._attach_to_stack(stack, commit_sha)
-
-    def _attach_to_stack(self, stack, commit_sha):
-        tags = {tag["Key"]: tag["Value"] for tag in stack.get("Tags", [])}
-        request_id = tags.get("RequestId", "")
-        record = self._read_record(request_id) if REQUEST_ID_PATTERN.match(request_id) else None
-        if record is None:
-            raise ValidationError("an untracked stack already exists for this RC and mode")
-        if record.commit_sha != commit_sha:
-            raise ValidationError("commit_sha conflicts with the existing attempt; pass a new attempt")
-        return {**self._current_state(record, stack), "existing": True}
+        return response(record, state, failure_stage)
 
     def _create_stack(self, record):
         mode_settings = RUN_MODES[record.mode]
         parameters = {
-            "JobId": record.job_id,
+            "JobId": record.run_id,
             "MatrixName": mode_settings["matrix"],
             "InstanceType": mode_settings["instance_type"],
             "RepoTag": record.resp_bench_ref,
@@ -257,17 +221,14 @@ class Dispatcher:
                 RoleARN=self.config.cloudformation_role_arn,
                 Tags=[
                     {"Key": "Project", "Value": "resp-bench"},
-                    {"Key": "RunId", "Value": record.job_id},
-                    {"Key": "RequestId", "Value": record.request_id},
+                    {"Key": "RunId", "Value": record.run_id},
                 ],
             )
-        except self.cloudformation.exceptions.AlreadyExistsException:
-            return self._existing_request(record.stack_name, record.commit_sha)
         except ClientError as error:
-            LOGGER.warning("create_stack failed for request %s: %s", record.request_id, error.response["Error"]["Code"])
-            self._write_record(ActivityRecord(**{**asdict(record), "dispatch_state": DISPATCH_FAILED}))
-            return response(record.request_id, DISPATCH_FAILED)
-        return response(record.request_id, DISPATCHED)
+            LOGGER.warning("create_stack failed for run %s: %s", record.run_id, error.response["Error"]["Code"])
+            self._write_record(RunRecord(**{**asdict(record), "dispatch_state": DISPATCH_FAILED}))
+            return response(record, DISPATCH_FAILED)
+        return response(record, DISPATCHED)
 
     def _describe_stack(self, stack_name):
         try:
@@ -277,20 +238,20 @@ class Dispatcher:
                 return None
             raise
 
-    def _record_key(self, request_id):
-        return f"{RECORD_PREFIX}/{request_id}.json"
+    def _record_key(self, run_id):
+        return f"{RECORD_PREFIX}/{run_id}.json"
 
     def _write_record(self, record):
         self.s3.put_object(
             Bucket=self.config.results_bucket,
-            Key=self._record_key(record.request_id),
+            Key=self._record_key(record.run_id),
             Body=json.dumps(asdict(record), indent=2).encode("utf-8"),
             ContentType="application/json",
         )
 
-    def _read_record(self, request_id):
-        document = self._read_json(self._record_key(request_id))
-        return ActivityRecord(**document) if document else None
+    def _read_record(self, run_id):
+        document = self._read_json(self._record_key(run_id))
+        return RunRecord(**document) if document else None
 
     def _read_json(self, key):
         try:
@@ -302,9 +263,9 @@ class Dispatcher:
         return json.loads(body)
 
 
-def response(request_id, state, failure_stage=None):
-    """Build a sanitized response."""
-    body = {"request_id": request_id, "state": state}
+def response(record, state, failure_stage=None):
+    """Build the response for a run."""
+    body = {"run_id": record.run_id, "state": state, "results_prefix": record.results_prefix}
     if failure_stage:
         body["failure_stage"] = failure_stage
     return body
@@ -331,5 +292,5 @@ def handle(dispatcher, event):
         result = operation(event)
     except ValidationError as error:
         return {"error": str(error)}
-    LOGGER.info("operation=%s request_id=%s state=%s", event["operation"], result["request_id"], result["state"])
+    LOGGER.info("operation=%s run_id=%s state=%s", event["operation"], result["run_id"], result["state"])
     return result
