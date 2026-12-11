@@ -1,0 +1,60 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  GitHub Actions OIDC role that may only invoke the resp-bench release
+  dispatcher's `live` alias. Deploy after template.yaml; see README.md.
+
+Parameters:
+
+  RoleName:
+    Type: String
+    Default: ValkeyGLIDETesting
+
+  DispatcherAliasArn:
+    Type: String
+    AllowedPattern: "^arn:aws:lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9_-]+:live$"
+    Description: DispatcherAliasArn output of the dispatcher stack.
+
+  GitHubSubjects:
+    Type: CommaDelimitedList
+    Default: "repo:valkey-io/valkey-glide-ruby:ref:refs/tags/v*"
+    Description: >-
+      OIDC `sub` patterns allowed to assume the role, e.g. release tags or one
+      branch (repo:<owner>/<repo>:ref:refs/heads/<branch>).
+
+Resources:
+
+  GitHubDispatcherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubjects
+      Policies:
+        - PolicyName: InvokeReleaseDispatcher
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Ref DispatcherAliasArn
+      Tags:
+        - Key: Project
+          Value: resp-bench
+
+Outputs:
+
+  RoleArn:
+    Description: Store as the GitHub secret the dispatch workflow assumes.
+    Value: !GetAtt GitHubDispatcherRole.Arn

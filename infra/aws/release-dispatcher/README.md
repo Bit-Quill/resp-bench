@@ -59,6 +59,17 @@ infra/aws/release-dispatcher/deploy.sh                  # origin/main
 
 The script deploys from a temporary worktree of the given revision with the caller's AWS session. The Lambda bundles `benchmark.yaml` from that same revision.
 
+## GitHub Actions role
+
+[`github-role.yaml`](github-role.yaml) creates an OIDC role (default name `ValkeyGLIDETesting`) whose only permission is `lambda:InvokeFunction` on the `live` alias. `GitHubSubjects` lists the OIDC `sub` patterns allowed to assume it.
+
+```bash
+aws cloudformation deploy --region us-east-1 --stack-name resp-bench-dispatcher-github-role \
+  --template-file infra/aws/release-dispatcher/github-role.yaml --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides DispatcherAliasArn=<alias-arn> \
+    "GitHubSubjects=repo:valkey-io/valkey-glide-ruby:ref:refs/tags/v*"
+```
+
 ## Cleanup
 
 Each instance terminates itself. Delete each stack shell afterwards with the [stack cleanup procedure](../../README.md). Stacks created by the dispatcher use its CloudFormation service role, so deletion works with any principal allowed to delete the stack.
