@@ -211,13 +211,14 @@ infra/aws/bench-aws.sh delete resp-bench-<job_id>
 ```
 
 > There is intentionally **no watchdog Lambda** or auto-teardown. `delete-stack`
-> is a deliberate, documented manual step.
+> is a deliberate, documented manual step. Stacks launched by the
+> [release dispatcher](aws/release-dispatcher/README.md) are cleaned up the same way.
 
 To list every leftover shell:
 
 ```
 aws cloudformation list-stacks --region us-east-1 \
-  --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE \
+  --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE ROLLBACK_COMPLETE \
   --query "StackSummaries[?starts_with(StackName, 'resp-bench-')].StackName"
 ```
 
