@@ -8,7 +8,7 @@ Invocation is IAM-authenticated through the `live` alias. There is no function U
 
 | Mode | Matrix | Instance | Runtime cap |
 | --- | --- | --- | --- |
-| `performance-smoke` | `ruby-glide-version-smoke` | `m5.large` | 60 min |
+| `smoke` | `ruby-glide-version-smoke` | `m5.large` | 60 min |
 | `performance` | `perf-ruby` | `c5.metal` | 180 min |
 | `stability` | `soak-ruby` (12-hour memory soak) | `m5.2xlarge` | 780 min |
 
@@ -17,7 +17,7 @@ Invocation is IAM-authenticated through the `live` alias. There is no function U
 ```bash
 aws lambda invoke --region us-east-1 --function-name <alias-arn> \
   --cli-binary-format raw-in-base64-out \
-  --payload '{"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "performance-smoke"}' out.json
+  --payload '{"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "smoke"}' out.json
 
 aws lambda invoke --region us-east-1 --function-name <alias-arn> \
   --cli-binary-format raw-in-base64-out \

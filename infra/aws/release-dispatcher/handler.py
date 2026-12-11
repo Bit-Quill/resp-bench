@@ -33,7 +33,7 @@ LOGGER = logging.getLogger()
 LOGGER.setLevel(logging.INFO)
 
 RUN_MODES = {
-    "performance-smoke": {
+    "smoke": {
         "matrix": "ruby-glide-version-smoke",
         "instance_type": "m5.large",
         "runtime_cap_minutes": 60,

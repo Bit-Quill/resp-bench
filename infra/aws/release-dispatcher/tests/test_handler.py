@@ -18,8 +18,8 @@ import handler  # noqa: E402
 BUCKET = "results-bucket"
 ROLE_ARN = "arn:aws:iam::123456789012:role/benchmark-stack-role"
 NOW = datetime(2026, 12, 11, 1, 2, 3, tzinfo=timezone.utc)
-SMOKE_EVENT = {"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "performance-smoke"}
-RUN_ID = "ruby-performance-smoke-20261211-010203-abc123"
+SMOKE_EVENT = {"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "smoke"}
+RUN_ID = "ruby-smoke-20261211-010203-abc123"
 STACK_NAME = f"resp-bench-{RUN_ID}"
 RESULTS_PREFIX = f"runs/ruby/1.2.0/rc/1.2.0-rc1/{RUN_ID}"
 
@@ -57,7 +57,7 @@ def record_document(**overrides):
     document = {
         "run_id": RUN_ID,
         "gem_version": "1.2.0.pre.rc1",
-        "mode": "performance-smoke",
+        "mode": "smoke",
         "stack_name": STACK_NAME,
         "results_prefix": RESULTS_PREFIX,
         "resp_bench_ref": "main",
@@ -113,7 +113,7 @@ def test_unknown_operation_is_rejected(dispatcher):
 def test_dispatch_creates_stack_with_bench_aws_parameters(dispatcher, clients, monkeypatch):
     _, _, cloudformation_stub, s3_stub = clients
     monkeypatch.setattr(handler.secrets, "choice", lambda alphabet: "a")
-    run_id = "ruby-performance-smoke-20261211-010203-aaaaaa"
+    run_id = "ruby-smoke-20261211-010203-aaaaaa"
     results = f"runs/ruby/1.2.0/rc/1.2.0-rc1/{run_id}"
     record_written(s3_stub)
     expected_parameters = {
@@ -244,7 +244,7 @@ def test_status_rejects_malformed_run_id(dispatcher):
 @pytest.mark.parametrize(
     "mode, matrix, instance_type, runtime_cap",
     [
-        ("performance-smoke", "ruby-glide-version-smoke", "m5.large", "60"),
+        ("smoke", "ruby-glide-version-smoke", "m5.large", "60"),
         ("performance", "perf-ruby", "c5.metal", "180"),
         ("stability", "soak-ruby", "m5.2xlarge", "780"),
     ],
