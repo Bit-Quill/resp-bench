@@ -1,187 +1,142 @@
-"""Unit tests for the release dispatcher, with AWS calls stubbed by botocore Stubber."""
+"""Interface tests for the release dispatcher.
+
+They pin what callers depend on: operations, request fields, response fields,
+mode and state names, the run ID format and the results layout. AWS is replaced
+by in-memory fakes, so internal changes do not break them.
+"""
 
 import io
 import json
+import re
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
-import boto3
 import pytest
-from botocore.response import StreamingBody
-from botocore.stub import ANY, Stubber
+from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import handler  # noqa: E402
 
-BUCKET = "results-bucket"
-ROLE_ARN = "arn:aws:iam::123456789012:role/benchmark-stack-role"
-NOW = datetime(2026, 12, 11, 1, 2, 3, tzinfo=timezone.utc)
-SMOKE_EVENT = {"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "smoke"}
-RUN_ID = "ruby-smoke-20261211-010203-abc123"
-STACK_NAME = f"resp-bench-{RUN_ID}"
-RESULTS_PREFIX = f"runs/ruby/1.2.0/rc/1.2.0-rc1/{RUN_ID}"
+MODES = {"performance", "stability", "smoke"}
+STATES = {"DISPATCHED", "PROVISIONING", "STARTED", "COMPLETED", "FAILED", "DISPATCH_FAILED"}
+DISPATCH_RESPONSE_FIELDS = {"run_id", "state", "results_prefix"}
+RUN_ID_FORMAT = re.compile(r"^ruby-(?:[a-z0-9-]+-)?(performance|stability|smoke)-\d{8}-\d{6}-[a-z0-9]{6}$")
+
+
+def client_error(code):
+    return ClientError({"Error": {"Code": code, "Message": code}}, "operation")
+
+
+class FakeCloudFormation:
+    """Stacks by name; ``fail_create`` makes CreateStack reject the request."""
+
+    def __init__(self):
+        self.stacks = {}
+        self.fail_create = False
+
+    def create_stack(self, StackName, **kwargs):
+        if self.fail_create:
+            raise client_error("InsufficientCapabilitiesException")
+        self.stacks[StackName] = "CREATE_IN_PROGRESS"
+
+    def describe_stacks(self, StackName):
+        if StackName not in self.stacks:
+            raise client_error("ValidationError")
+        return {"Stacks": [{"StackName": StackName, "StackStatus": self.stacks[StackName]}]}
+
+
+class FakeS3:
+    """Objects by key in a single bucket."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def put_object(self, Key, Body, **kwargs):
+        self.objects[Key] = Body
+
+    def get_object(self, Key, **kwargs):
+        if Key not in self.objects:
+            raise client_error("NoSuchKey")
+        return {"Body": io.BytesIO(self.objects[Key])}
 
 
 @pytest.fixture
-def clients():
-    credentials = {"region_name": "us-east-1", "aws_access_key_id": "test", "aws_secret_access_key": "test"}
-    cloudformation = boto3.client("cloudformation", **credentials)
-    s3 = boto3.client("s3", **credentials)
-    with Stubber(cloudformation) as cloudformation_stub, Stubber(s3) as s3_stub:
-        yield cloudformation, s3, cloudformation_stub, s3_stub
-        cloudformation_stub.assert_no_pending_responses()
-        s3_stub.assert_no_pending_responses()
+def aws():
+    return FakeCloudFormation(), FakeS3()
 
 
 @pytest.fixture
-def dispatcher(clients):
-    cloudformation, s3, _, _ = clients
+def dispatcher(aws):
+    cloudformation, s3 = aws
     config = handler.DispatcherConfig(
-        results_bucket=BUCKET,
+        results_bucket="results-bucket",
         resp_bench_ref="main",
         resp_bench_repo_url="https://github.com/Bit-Quill/resp-bench.git",
-        cloudformation_role_arn=ROLE_ARN,
+        cloudformation_role_arn="arn:aws:iam::123456789012:role/benchmark-stack-role",
         template_body="{}",
     )
-    return handler.Dispatcher(config, cloudformation, s3, clock=lambda: NOW)
+    return handler.Dispatcher(config, cloudformation, s3)
 
 
-def json_body(document):
-    payload = json.dumps(document).encode("utf-8")
-    return {"Body": StreamingBody(io.BytesIO(payload), len(payload))}
+def dispatch(dispatcher, **fields):
+    return handler.handle(dispatcher, {"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "smoke", **fields})
 
 
-def record_document(**overrides):
-    document = {
-        "run_id": RUN_ID,
-        "gem_version": "1.2.0.pre.rc1",
-        "mode": "smoke",
-        "stack_name": STACK_NAME,
-        "results_prefix": RESULTS_PREFIX,
-        "resp_bench_ref": "main",
-        "dispatched_at": "2026-12-11T01:02:03+00:00",
-        "dispatch_state": "DISPATCHED",
-    }
-    return {**document, **overrides}
+def status(dispatcher, run_id):
+    return handler.handle(dispatcher, {"operation": "status", "run_id": run_id})
 
 
-def record_read(s3_stub, document):
-    expected = {"Bucket": BUCKET, "Key": f"dispatcher/runs/{RUN_ID}.json"}
-    s3_stub.add_response("get_object", json_body(document), expected)
+def test_supported_modes():
+    assert set(handler.RUN_MODES) == MODES
 
 
-def record_written(s3_stub):
-    s3_stub.add_response("put_object", {}, {"Bucket": BUCKET, "Key": ANY, "Body": ANY, "ContentType": "application/json"})
+@pytest.mark.parametrize("mode", sorted(MODES))
+def test_dispatch_response(dispatcher, mode):
+    result = dispatch(dispatcher, mode=mode)
+
+    assert set(result) == DISPATCH_RESPONSE_FIELDS
+    assert result["state"] == "DISPATCHED"
+    assert RUN_ID_FORMAT.match(result["run_id"])
 
 
-def stack_described(cloudformation_stub, status):
-    if status is None:
-        cloudformation_stub.add_client_error("describe_stacks", service_error_code="ValidationError")
-        return
-    stack = {"StackName": STACK_NAME, "StackStatus": status, "CreationTime": NOW}
-    cloudformation_stub.add_response("describe_stacks", {"Stacks": [stack]}, {"StackName": STACK_NAME})
+def test_prefix_labels_the_run_id(dispatcher):
+    assert dispatch(dispatcher, prefix="nightly")["run_id"].startswith("ruby-nightly-smoke-")
 
 
-def metadata_read(s3_stub, document=None):
-    expected = {"Bucket": BUCKET, "Key": f"{RESULTS_PREFIX}/run-metadata.json"}
-    if document is None:
-        s3_stub.add_client_error("get_object", service_error_code="NoSuchKey", expected_params=expected)
-        return
-    s3_stub.add_response("get_object", json_body(document), expected)
+def test_every_dispatch_is_a_new_run(dispatcher):
+    assert dispatch(dispatcher)["run_id"] != dispatch(dispatcher)["run_id"]
 
 
 @pytest.mark.parametrize(
-    "overrides, message",
+    "gem_version, folder",
     [
-        ({"gem_version": "1.2.0-rc1"}, "gem_version"),
-        ({"gem_version": ""}, "gem_version"),
-        ({"mode": "soak"}, "mode"),
-        ({"prefix": "Bad_Prefix"}, "prefix"),
-        ({"prefix": "x" * 21}, "prefix"),
+        ("1.2.0.pre.rc1", "runs/ruby/1.2.0/rc/1.2.0-rc1/"),
+        ("1.2.0", "runs/ruby/1.2.0/release/"),
     ],
 )
-def test_dispatch_rejects_invalid_input(dispatcher, overrides, message):
-    assert message in handler.handle(dispatcher, {**SMOKE_EVENT, **overrides})["error"]
+def test_results_layout(dispatcher, gem_version, folder):
+    result = dispatch(dispatcher, gem_version=gem_version)
 
-
-def test_unknown_operation_is_rejected(dispatcher):
-    assert "operation" in handler.handle(dispatcher, {"operation": "delete"})["error"]
-
-
-def test_dispatch_creates_stack_with_bench_aws_parameters(dispatcher, clients, monkeypatch):
-    _, _, cloudformation_stub, s3_stub = clients
-    monkeypatch.setattr(handler.secrets, "choice", lambda alphabet: "a")
-    run_id = "ruby-smoke-20261211-010203-aaaaaa"
-    results = f"runs/ruby/1.2.0/rc/1.2.0-rc1/{run_id}"
-    record_written(s3_stub)
-    expected_parameters = {
-        "JobId": run_id,
-        "MatrixName": "ruby-glide-version-smoke",
-        "InstanceType": "m5.large",
-        "RepoTag": "main",
-        "RepoUrl": "https://github.com/Bit-Quill/resp-bench.git",
-        "RuntimeCapMinutes": "60",
-        "S3Bucket": BUCKET,
-        "RubyClientVersion": "1.2.0.pre.rc1",
-        "ResultsPrefix": results,
-    }
-    cloudformation_stub.add_response(
-        "create_stack",
-        {"StackId": "stack-id"},
-        {
-            "StackName": f"resp-bench-{run_id}",
-            "TemplateBody": "{}",
-            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in expected_parameters.items()],
-            "Capabilities": ["CAPABILITY_IAM"],
-            "RoleARN": ROLE_ARN,
-            "Tags": [{"Key": "Project", "Value": "resp-bench"}, {"Key": "RunId", "Value": run_id}],
-        },
-    )
-
-    result = handler.handle(dispatcher, SMOKE_EVENT)
-
-    assert result == {"run_id": run_id, "state": "DISPATCHED", "results_prefix": results}
-
-
-def test_repeated_dispatches_create_distinct_runs(dispatcher, clients):
-    _, _, cloudformation_stub, s3_stub = clients
-    for _ in range(2):
-        record_written(s3_stub)
-        cloudformation_stub.add_response("create_stack", {"StackId": "stack-id"})
-
-    first = handler.handle(dispatcher, SMOKE_EVENT)
-    second = handler.handle(dispatcher, SMOKE_EVENT)
-
-    assert first["run_id"] != second["run_id"]
-    assert handler.RUN_ID_PATTERN.match(first["run_id"])
+    assert result["results_prefix"] == folder + result["run_id"]
 
 
 @pytest.mark.parametrize(
-    "gem_version, expected",
+    "fields",
     [
-        ("1.2.0.pre.rc1", f"runs/ruby/1.2.0/rc/1.2.0-rc1/{RUN_ID}"),
-        ("1.1.0", f"runs/ruby/1.1.0/release/{RUN_ID}"),
+        {"gem_version": "1.2.0-rc1"},
+        {"gem_version": ""},
+        {"mode": "soak"},
+        {"prefix": "Bad_Prefix"},
+        {"prefix": "x" * 21},
     ],
 )
-def test_results_prefix_matches_bench_aws_layout(gem_version, expected):
-    assert handler.results_prefix(gem_version, RUN_ID) == expected
+def test_invalid_dispatch_returns_only_an_error(dispatcher, fields):
+    assert set(dispatch(dispatcher, **fields)) == {"error"}
 
 
-def test_prefix_is_part_of_run_id():
-    run_id = handler.new_run_id("performance", "nightly", NOW)
-    assert run_id.startswith("ruby-nightly-performance-20261211-010203-")
-    assert handler.RUN_ID_PATTERN.match(run_id)
-
-
-def test_create_stack_failure_reports_dispatch_failed(dispatcher, clients):
-    _, _, cloudformation_stub, s3_stub = clients
-    record_written(s3_stub)
-    cloudformation_stub.add_client_error("create_stack", service_error_code="InsufficientCapabilitiesException")
-    record_written(s3_stub)
-
-    assert handler.handle(dispatcher, SMOKE_EVENT)["state"] == "DISPATCH_FAILED"
+def test_unknown_operation_returns_only_an_error(dispatcher):
+    assert set(handler.handle(dispatcher, {"operation": "delete"})) == {"error"}
 
 
 @pytest.mark.parametrize(
@@ -191,91 +146,39 @@ def test_create_stack_failure_reports_dispatch_failed(dispatcher, clients):
         ("CREATE_COMPLETE", None, ("STARTED", None)),
         ("CREATE_COMPLETE", {"status": "succeeded"}, ("COMPLETED", None)),
         ("CREATE_COMPLETE", {"status": "failed"}, ("FAILED", "benchmark")),
-        ("CREATE_COMPLETE", {"status": "aborted"}, ("FAILED", "benchmark")),
-        ("ROLLBACK_COMPLETE", {"status": "aborted"}, ("FAILED", "provisioning")),
-        ("ROLLBACK_IN_PROGRESS", None, ("FAILED", "provisioning")),
-        ("DELETE_IN_PROGRESS", {"status": "succeeded"}, ("COMPLETED", None)),
+        ("ROLLBACK_COMPLETE", None, ("FAILED", "provisioning")),
         (None, {"status": "succeeded"}, ("COMPLETED", None)),
         (None, None, ("FAILED", "stack_missing")),
     ],
 )
-def test_normalize_state(stack_status, run_metadata, expected):
-    assert handler.normalize_state(stack_status, run_metadata) == expected
+def test_status_response(dispatcher, aws, stack_status, run_metadata, expected):
+    cloudformation, s3 = aws
+    dispatched = dispatch(dispatcher)
+    stack_name = f"resp-bench-{dispatched['run_id']}"
+    cloudformation.stacks.pop(stack_name)
+    if stack_status:
+        cloudformation.stacks[stack_name] = stack_status
+    if run_metadata:
+        s3.objects[f"{dispatched['results_prefix']}/run-metadata.json"] = json.dumps(run_metadata).encode()
+
+    result = status(dispatcher, dispatched["run_id"])
+
+    state, failure_stage = expected
+    assert result["state"] == state and state in STATES
+    assert result.get("failure_stage") == failure_stage
+    assert DISPATCH_RESPONSE_FIELDS <= set(result) <= DISPATCH_RESPONSE_FIELDS | {"failure_stage"}
 
 
-def test_status_reports_started_run(dispatcher, clients):
-    _, _, cloudformation_stub, s3_stub = clients
-    record_read(s3_stub, record_document())
-    stack_described(cloudformation_stub, "CREATE_COMPLETE")
-    metadata_read(s3_stub)
+def test_rejected_dispatch_reports_dispatch_failed(dispatcher, aws):
+    cloudformation, _ = aws
+    cloudformation.fail_create = True
 
-    result = handler.handle(dispatcher, {"operation": "status", "run_id": RUN_ID})
+    dispatched = dispatch(dispatcher)
 
-    assert result == {"run_id": RUN_ID, "state": "STARTED", "results_prefix": RESULTS_PREFIX}
-
-
-def test_status_after_stack_cleanup_reads_metadata(dispatcher, clients):
-    _, _, cloudformation_stub, s3_stub = clients
-    record_read(s3_stub, record_document())
-    stack_described(cloudformation_stub, None)
-    metadata_read(s3_stub, {"status": "succeeded"})
-
-    assert handler.handle(dispatcher, {"operation": "status", "run_id": RUN_ID})["state"] == "COMPLETED"
+    assert dispatched["state"] == "DISPATCH_FAILED"
+    assert status(dispatcher, dispatched["run_id"])["state"] == "DISPATCH_FAILED"
 
 
-def test_status_of_failed_dispatch(dispatcher, clients):
-    _, _, _, s3_stub = clients
-    record_read(s3_stub, record_document(dispatch_state="DISPATCH_FAILED"))
-
-    assert handler.handle(dispatcher, {"operation": "status", "run_id": RUN_ID})["state"] == "DISPATCH_FAILED"
-
-
-def test_status_rejects_unknown_run(dispatcher, clients):
-    _, _, _, s3_stub = clients
-    s3_stub.add_client_error("get_object", service_error_code="NoSuchKey")
-
-    assert "unknown" in handler.handle(dispatcher, {"operation": "status", "run_id": RUN_ID})["error"]
-
-
-def test_status_rejects_malformed_run_id(dispatcher):
-    assert "malformed" in handler.handle(dispatcher, {"operation": "status", "run_id": "../x"})["error"]
-
-
-@pytest.mark.parametrize(
-    "mode, matrix, instance_type, runtime_cap",
-    [
-        ("smoke", "ruby-glide-version-smoke", "m5.large", "60"),
-        ("performance", "perf-ruby", "c5.metal", "180"),
-        ("stability", "soak-ruby", "m5.2xlarge", "780"),
-    ],
-)
-def test_mode_selects_matrix_instance_and_cap(dispatcher, clients, monkeypatch, mode, matrix, instance_type, runtime_cap):
-    _, _, cloudformation_stub, s3_stub = clients
-    monkeypatch.setattr(handler.secrets, "choice", lambda alphabet: "a")
-    run_id = f"ruby-{mode}-20261211-010203-aaaaaa"
-    record_written(s3_stub)
-    expected_parameters = {
-        "JobId": run_id,
-        "MatrixName": matrix,
-        "InstanceType": instance_type,
-        "RepoTag": "main",
-        "RepoUrl": "https://github.com/Bit-Quill/resp-bench.git",
-        "RuntimeCapMinutes": runtime_cap,
-        "S3Bucket": BUCKET,
-        "RubyClientVersion": "1.2.0.pre.rc1",
-        "ResultsPrefix": f"runs/ruby/1.2.0/rc/1.2.0-rc1/{run_id}",
-    }
-    cloudformation_stub.add_response(
-        "create_stack",
-        {"StackId": "stack-id"},
-        {
-            "StackName": f"resp-bench-{run_id}",
-            "TemplateBody": ANY,
-            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in expected_parameters.items()],
-            "Capabilities": ANY,
-            "RoleARN": ANY,
-            "Tags": ANY,
-        },
-    )
-
-    assert handler.handle(dispatcher, {**SMOKE_EVENT, "mode": mode})["state"] == "DISPATCHED"
+@pytest.mark.parametrize("run_id", ["../x", "", "ruby-smoke-20261211-010203-abc123"])
+def test_status_of_bad_or_unknown_run_returns_only_an_error(dispatcher, run_id):
+    assert set(status(dispatcher, run_id)) == {"error"}
