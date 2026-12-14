@@ -17,10 +17,10 @@ Parameters:
 
   GitHubSubjects:
     Type: CommaDelimitedList
-    Default: "repo:valkey-io/valkey-glide-ruby:ref:refs/tags/v*,repo:valkey-io/valkey-glide-ruby:ref:refs/heads/release-*"
+    Default: "repo:valkey-io/valkey-glide-ruby:ref:refs/tags/v*,repo:valkey-io/valkey-glide-ruby:ref:refs/heads/release-*,repo:valkey-io/valkey-glide-ruby:ref:refs/heads/main"
     Description: >-
-      GitHub OIDC subjects allowed to assume the role. Defaults to v* tags
-      and release-* branches in valkey-io/valkey-glide-ruby.
+      GitHub OIDC subjects allowed to assume the role. Defaults to the main
+      branch, release-* branches, and v* tags in valkey-io/valkey-glide-ruby.
 
 Resources:
 
