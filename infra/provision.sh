@@ -26,6 +26,11 @@
 #   DOTNET_ROOT    Where to install the .NET SDK. Default: /usr/local/dotnet
 #                  (falls back to $HOME/.dotnet if that is not writable).
 #   DOTNET_CHANNEL .NET SDK channel to install. Default: 10.0
+#   VALKEY_GLIDE_PHP_VERSION
+#                  valkey-io/valkey-glide-php version to install with PIE from
+#                  Packagist (e.g. 1.2.0, 1.3.0-rc1). Empty (default) skips the
+#                  PHP toolchain and extension installs entirely.
+#   PHP_MINOR      PHP minor version to install on dnf systems. Default: 8.3
 #   SKIP_SERVER_BUILD  If "1", skip compiling the Valkey server.
 #   SKIP_WARM_CACHES   If "1", skip the throwaway engine builds.
 #
@@ -337,10 +342,126 @@ git -C "${GLIDE_CHECKOUT_DIR}" fetch --depth 1 origin "${GLIDE_COMMIT}"
 git -C "${GLIDE_CHECKOUT_DIR}" checkout --detach "${GLIDE_COMMIT}"
 git -C "${GLIDE_CHECKOUT_DIR}" rev-parse --short HEAD 2>&1 | sed 's/^/[provision]   valkey-glide @ /' || true
 
+# ═════════════════════════════════════════════════════════════════════════════
+# LANGUAGE: PHP — engines: valkey-glide-php, phpredis. OPT-IN: runs only when
+#   VALKEY_GLIDE_PHP_VERSION is set, because ext-valkey_glide compiles the
+#   GLIDE Rust core from source (many minutes).
+#
+#   The exact published valkey-glide-php release is installed with PIE from
+#   Packagist, plus phpredis as the yardstick. The build needs PHP dev headers,
+#   autotools, protobuf-c, protoc >= 3.20, libffi, Rust and cbindgen.
+# ═════════════════════════════════════════════════════════════════════════════
+
+VALKEY_GLIDE_PHP_VERSION="${VALKEY_GLIDE_PHP_VERSION:-}"
+if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
+  PHP_MINOR="${PHP_MINOR:-8.3}"
+  log "LANGUAGE: PHP — installing PHP ${PHP_MINOR} + build deps, then valkey-glide-php ${VALKEY_GLIDE_PHP_VERSION} via PIE"
+
+  if [ "${PKG}" = "dnf" ]; then
+    pkg_install "php${PHP_MINOR}" "php${PHP_MINOR}-cli" "php${PHP_MINOR}-devel" \
+                autoconf automake libtool unzip protobuf-c-devel protobuf-c-compiler \
+                libffi-devel -- \
+                php-cli php-dev autoconf automake libtool unzip libprotobuf-c-dev \
+                protobuf-c-compiler libffi-dev
+    # PIE needs these; package names vary by distro, so a miss shows up as a
+    # PIE error rather than failing here.
+    pkg_install "php${PHP_MINOR}-mbstring" "php${PHP_MINOR}-xml" "php${PHP_MINOR}-zip" \
+                -- php-mbstring php-xml php-zip || log "WARNING: optional PHP extensions for PIE not installed"
+    # Versioned packages may expose only php8.3 / phpize8.3 style names.
+    for tool in php phpize php-config; do
+      if ! command -v "${tool}" >/dev/null 2>&1 && command -v "${tool}${PHP_MINOR}" >/dev/null 2>&1; then
+        ${SUDO} ln -sf "$(command -v "${tool}${PHP_MINOR}")" "/usr/local/bin/${tool}"
+      fi
+    done
+  else
+    pkg_install -- php-cli php-dev php-mbstring php-xml php-zip autoconf automake libtool unzip \
+                libprotobuf-c-dev protobuf-c-compiler libffi-dev
+  fi
+  hash -r
+  for tool in php phpize php-config protoc-c; do
+    command -v "${tool}" >/dev/null 2>&1 || { err "${tool} not found after PHP package install"; exit 1; }
+  done
+  php -v 2>&1 | head -n1 | sed 's/^/[provision]   /' || true
+
+  # ext-valkey_glide needs protoc >= 3.20.0 (AL2023 ships 3.19.6). If the
+  # distro protoc is older, install the upstream release and put it first on PATH.
+  protoc_too_old() {
+    local v
+    v="$(protoc --version 2>/dev/null | awk '{print $2}')"
+    [ "$(printf '%s\n3.20.0\n' "${v}" | sort -V | head -n1)" != "3.20.0" ]
+  }
+  if protoc_too_old; then
+    PROTOC_VERSION="${PROTOC_VERSION:-3.20.3}"
+    case "$(uname -m)" in
+      x86_64)  protoc_arch="x86_64" ;;
+      aarch64) protoc_arch="aarch_64" ;;
+      *) err "no protoc ${PROTOC_VERSION} release for $(uname -m)"; exit 1 ;;
+    esac
+    PROTOC_DIR="/usr/local/protoc-${PROTOC_VERSION}"
+    if [ ! -x "${PROTOC_DIR}/bin/protoc" ]; then
+      log "distro protoc is older than 3.20.0; installing protoc ${PROTOC_VERSION} into ${PROTOC_DIR}"
+      curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${protoc_arch}.zip" \
+        -o /tmp/protoc.zip
+      ${SUDO} mkdir -p "${PROTOC_DIR}"
+      ${SUDO} unzip -q -o /tmp/protoc.zip -d "${PROTOC_DIR}"
+      rm -f /tmp/protoc.zip
+    fi
+    export PATH="${PROTOC_DIR}/bin:${PATH}"
+    hash -r
+    if protoc_too_old; then
+      err "protoc $(protoc --version 2>/dev/null) is still older than 3.20.0 after installing ${PROTOC_VERSION}"
+      exit 1
+    fi
+  fi
+  protoc --version 2>&1 | sed 's/^/[provision]   /' || true
+
+  # The build compiles the GLIDE Rust core and needs cbindgen. rustup has no
+  # default toolchain yet; give the PHP build one (rust/ still pins its own).
+  rustup toolchain install stable --profile minimal
+  rustup default stable
+  if ! command -v cbindgen >/dev/null 2>&1; then
+    cargo install cbindgen --locked
+  fi
+
+  # PIE: download the phar once.
+  if ! command -v pie >/dev/null 2>&1; then
+    curl -fsSL https://github.com/php/pie/releases/latest/download/pie.phar -o /tmp/pie.phar
+    ${SUDO} install -m 0755 /tmp/pie.phar /usr/local/bin/pie
+    rm -f /tmp/pie.phar
+  fi
+  pie --version 2>&1 | head -n1 | sed 's/^/[provision]   /' || true
+
+  # Exact release only; no fallback, so a run never benchmarks the wrong client.
+  ${SUDO} env "PATH=${PATH}" HOME="${HOME}" pie install -n "valkey-io/valkey-glide-php:${VALKEY_GLIDE_PHP_VERSION}"
+  ${SUDO} env "PATH=${PATH}" HOME="${HOME}" pie install -n phpredis/phpredis
+
+  # pcntl: the engine forks one worker per connection.
+  php_modules="$(php -m 2>&1)"
+  for ext in valkey_glide redis pcntl; do
+    grep -qx "${ext}" <<<"${php_modules}" || { err "PHP extension ${ext} is not loaded after install"; exit 1; }
+  done
+  log "  valkey_glide $(php -r 'echo phpversion("valkey_glide");') (requested ${VALKEY_GLIDE_PHP_VERSION}); redis $(php -r 'echo phpversion("redis");')"
+
+  # Composer: php/vendor/ is gitignored, so `make php-build` needs composer or
+  # php-run exits 2 ("Autoloader not found"). Verify the phar's SHA-256.
+  if ! command -v composer >/dev/null 2>&1; then
+    curl -fsSL https://getcomposer.org/download/latest-stable/composer.phar -o /tmp/composer.phar
+    composer_sha="$(curl -fsSL https://getcomposer.org/download/latest-stable/composer.phar.sha256 | awk '{print $1}')"
+    echo "${composer_sha}  /tmp/composer.phar" | sha256sum -c - >/dev/null \
+      || { err "composer.phar checksum mismatch"; rm -f /tmp/composer.phar; exit 1; }
+    ${SUDO} install -m 0755 /tmp/composer.phar /usr/local/bin/composer
+    rm -f /tmp/composer.phar
+  fi
+  # Composer refuses to run as root without this; UserData runs as root.
+  env_add 'export COMPOSER_ALLOW_SUPERUSER=1'
+  composer --version 2>&1 | head -n1 | sed 's/^/[provision]   /' || true
+else
+  log "LANGUAGE: PHP — skipped (VALKEY_GLIDE_PHP_VERSION is empty)"
+fi
+
 # ─────────────────────────────────────────────────────────────────────────────
 # FUTURE ENGINES (leave room — see resp-bench plan §5.5):
 #   Go (#14):      install the Go toolchain + `go mod download`
-#   PHP (#15):     pkg_install php php-cli composer -- php-cli composer
 # Add each as its own "LANGUAGE:" block above, mirroring the pattern.
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -398,6 +519,10 @@ if [ "${SKIP_WARM_CACHES:-0}" != "1" ]; then
   make -C "${REPO_DIR}" python-build || log "WARNING: Python warm-up build failed (see above)"
   log "warming Rust build cache (cargo build --release)"
   make -C "${REPO_DIR}" rust-build || log "WARNING: Rust warm-up build failed (see above)"
+  if [ -n "${VALKEY_GLIDE_PHP_VERSION:-}" ]; then
+    log "warming PHP engine autoloader (php-build)"
+    make -C "${REPO_DIR}" php-build || log "WARNING: PHP warm-up build failed (see above)"
+  fi
 else
   log "SKIP_WARM_CACHES=1 — skipping engine cache warm-up"
 fi
