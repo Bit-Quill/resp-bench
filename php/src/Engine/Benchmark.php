@@ -234,10 +234,9 @@ final class Benchmark
     /**
      * Read a worker's socket until the worker closes it.
      *
-     * A worker only writes after its phase ends, which can be hours away.
-     * stream_get_contents() gives up after default_socket_timeout (60 s) and
-     * returns '', so keep reading through timeouts until EOF. Workers are
-     * bounded by their own deadline and then exit, which closes the socket.
+     * Workers write only after their phase ends (possibly hours later), but
+     * stream_get_contents() returns after default_socket_timeout (60 s). Keep
+     * reading through timeouts until EOF; workers exit at their own deadline.
      *
      * @param resource $fh
      */
@@ -250,10 +249,8 @@ final class Benchmark
                 return $payload === '' ? false : $payload;
             }
             $payload .= $chunk;
-            // feof() also reports true after a timeout, so check the metadata.
-            $meta = stream_get_meta_data($fh);
-            if (!$meta['timed_out']) {
-                // stream_get_contents() only returns without a timeout at EOF.
+            // Without a timeout, stream_get_contents() returned because of EOF.
+            if (!stream_get_meta_data($fh)['timed_out']) {
                 return $payload;
             }
         }

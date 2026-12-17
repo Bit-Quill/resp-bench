@@ -227,8 +227,7 @@ cmd_deploy() {
       "ResultsPrefix=${results_prefix}"
   )
 
-  # Only sent when set, so deploys that don't use PHP send the same parameters
-  # as before (the template default is empty = no PHP install).
+  # Only sent when set; the template default (empty) skips the PHP install.
   if [ -n "${PHP_CLIENT_VERSION}" ]; then
     deploy_cmd+=("PhpClientVersion=${PHP_CLIENT_VERSION}")
   fi

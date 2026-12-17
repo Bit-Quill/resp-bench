@@ -95,14 +95,12 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      Exact valkey-io/valkey-glide-php version the instance installs with PIE
-      from Packagist (exported as VALKEY_GLIDE_PHP_VERSION), e.g. 1.2.0 or
-      1.3.0-rc1 (no leading "v"). Empty (the default) skips the PHP toolchain
-      and extension installs entirely, so runs that do not use PHP engines pay
-      no provisioning cost. Needed for matrices that select valkey-glide-php
-      or phpredis.
-    # Same safe character set as RubyClientVersion, plus empty. Keep in sync
-    # with PHP_CLIENT_VERSION_PATTERN in bench-aws.sh.
+      Exact valkey-io/valkey-glide-php version installed with PIE from
+      Packagist (exported as VALKEY_GLIDE_PHP_VERSION), e.g. 1.2.0 or
+      1.3.0-rc1 (no leading "v"). Empty (default) skips all PHP installs.
+      Needed for matrices that select valkey-glide-php or phpredis.
+    # Same character set as RubyClientVersion, plus empty. Keep in sync with
+    # PHP_CLIENT_VERSION_PATTERN in bench-aws.sh.
     AllowedPattern: "^([0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$"
     ConstraintDescription: >-
       must be empty or a version made of dot/hyphen-separated alphanumeric
@@ -291,10 +289,8 @@ Resources:
           # exact version. AllowedPattern restricts it to safe characters.
           export VALKEY_GLIDE_RUBY_VERSION="${RubyClientVersion}"
 
-          # Selected valkey-glide-php version (empty = skip the PHP toolchain
-          # and extension installs). provision.sh installs that exact version
-          # with PIE; run-remote.sh records the resolved version. Same
-          # AllowedPattern safety as the Ruby version above.
+          # valkey-glide-php version for provision.sh (empty = skip PHP installs).
+          # AllowedPattern restricts it to safe characters.
           export VALKEY_GLIDE_PHP_VERSION="${PhpClientVersion}"
 
           # Cloud-agnostic toolchain install + engine build + cache warm-up.

@@ -344,16 +344,12 @@ git -C "${GLIDE_CHECKOUT_DIR}" rev-parse --short HEAD 2>&1 | sed 's/^/[provision
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LANGUAGE: PHP — engines: valkey-glide-php, phpredis. OPT-IN: runs only when
-#   VALKEY_GLIDE_PHP_VERSION is set, because installing ext-valkey_glide
-#   compiles the GLIDE Rust core from source (PIE "pre-packaged-source"),
-#   which adds many minutes to provisioning.
+#   VALKEY_GLIDE_PHP_VERSION is set, because ext-valkey_glide compiles the
+#   GLIDE Rust core from source (many minutes).
 #
-#   The exact valkey-io/valkey-glide-php release is installed with PIE from
-#   Packagist, so a run benchmarks the published package, not a branch. The
-#   build needs: PHP dev headers + autotools, protobuf-c (+ protoc-c),
-#   protoc >= 3.20 (installed by the Rust block above), libffi, a Rust
-#   toolchain and cbindgen. phpredis is installed with PIE too, as the
-#   yardstick for the GLIDE/phpredis ratio.
+#   The exact published valkey-glide-php release is installed with PIE from
+#   Packagist, plus phpredis as the yardstick. The build needs PHP dev headers,
+#   autotools, protobuf-c, protoc >= 3.20, libffi, Rust and cbindgen.
 # ═════════════════════════════════════════════════════════════════════════════
 
 VALKEY_GLIDE_PHP_VERSION="${VALKEY_GLIDE_PHP_VERSION:-}"
@@ -367,8 +363,8 @@ if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
                 libffi-devel -- \
                 php-cli php-dev autoconf automake libtool unzip libprotobuf-c-dev \
                 protobuf-c-compiler libffi-dev
-    # PIE (a Composer-style phar) needs these; names differ by distro, so a
-    # miss here surfaces as a clear PIE error rather than failing provisioning.
+    # PIE needs these; package names vary by distro, so a miss shows up as a
+    # PIE error rather than failing here.
     pkg_install "php${PHP_MINOR}-mbstring" "php${PHP_MINOR}-xml" "php${PHP_MINOR}-zip" \
                 -- php-mbstring php-xml php-zip || log "WARNING: optional PHP extensions for PIE not installed"
     # Versioned packages may expose only php8.3 / phpize8.3 style names.
@@ -378,9 +374,7 @@ if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
       fi
     done
   else
-    pkg_install php-cli php-dev php-mbstring php-xml php-zip autoconf automake libtool unzip \
-                libprotobuf-c-dev protobuf-c-compiler libffi-dev -- \
-                php-cli php-dev php-mbstring php-xml php-zip autoconf automake libtool unzip \
+    pkg_install -- php-cli php-dev php-mbstring php-xml php-zip autoconf automake libtool unzip \
                 libprotobuf-c-dev protobuf-c-compiler libffi-dev
   fi
   hash -r
@@ -389,9 +383,8 @@ if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
   done
   php -v 2>&1 | head -n1 | sed 's/^/[provision]   /' || true
 
-  # ext-valkey_glide requires protoc >= 3.20.0, but AL2023 ships 3.19.6. If the
-  # distro protoc is too old, install the upstream release the valkey-glide-php
-  # README uses and put it first on PATH for the rest of provisioning.
+  # ext-valkey_glide needs protoc >= 3.20.0 (AL2023 ships 3.19.6). If the
+  # distro protoc is older, install the upstream release and put it first on PATH.
   protoc_too_old() {
     local v
     v="$(protoc --version 2>/dev/null | awk '{print $2}')"
@@ -422,9 +415,8 @@ if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
   fi
   protoc --version 2>&1 | sed 's/^/[provision]   /' || true
 
-  # The build compiles the GLIDE Rust core and needs cbindgen. rustup was
-  # installed above with no default toolchain; give the PHP build one (the
-  # rust/ engine still pins its own via rust/rust-toolchain.toml).
+  # The build compiles the GLIDE Rust core and needs cbindgen. rustup has no
+  # default toolchain yet; give the PHP build one (rust/ still pins its own).
   rustup toolchain install stable --profile minimal
   rustup default stable
   if ! command -v cbindgen >/dev/null 2>&1; then
@@ -439,20 +431,19 @@ if [ -n "${VALKEY_GLIDE_PHP_VERSION}" ]; then
   fi
   pie --version 2>&1 | head -n1 | sed 's/^/[provision]   /' || true
 
-  # Install the exact requested release; hard-fail (do not fall back to a
-  # different version) so a run never silently benchmarks the wrong client.
+  # Exact release only; no fallback, so a run never benchmarks the wrong client.
   ${SUDO} env "PATH=${PATH}" HOME="${HOME}" pie install -n "valkey-io/valkey-glide-php:${VALKEY_GLIDE_PHP_VERSION}"
   ${SUDO} env "PATH=${PATH}" HOME="${HOME}" pie install -n phpredis/phpredis
 
-  php -m 2>&1 | grep -q '^valkey_glide$' || { err "valkey_glide extension is not loaded after install"; exit 1; }
-  php -m 2>&1 | grep -q '^redis$' || { err "redis (phpredis) extension is not loaded after install"; exit 1; }
-  # The engine forks one worker per connection.
-  php -m 2>&1 | grep -q '^pcntl$' || { err "pcntl extension is not available (the PHP engine needs it to fork workers)"; exit 1; }
+  # pcntl: the engine forks one worker per connection.
+  php_modules="$(php -m 2>&1)"
+  for ext in valkey_glide redis pcntl; do
+    grep -qx "${ext}" <<<"${php_modules}" || { err "PHP extension ${ext} is not loaded after install"; exit 1; }
+  done
   log "  valkey_glide $(php -r 'echo phpversion("valkey_glide");') (requested ${VALKEY_GLIDE_PHP_VERSION}); redis $(php -r 'echo phpversion("redis");')"
 
-  # Composer: the engine has no bundled autoloader (php/vendor/ is gitignored),
-  # so `make php-build` must run `composer install` or php-run exits 2 with
-  # "Autoloader not found". Verify the phar against the published SHA-256.
+  # Composer: php/vendor/ is gitignored, so `make php-build` needs composer or
+  # php-run exits 2 ("Autoloader not found"). Verify the phar's SHA-256.
   if ! command -v composer >/dev/null 2>&1; then
     curl -fsSL https://getcomposer.org/download/latest-stable/composer.phar -o /tmp/composer.phar
     composer_sha="$(curl -fsSL https://getcomposer.org/download/latest-stable/composer.phar.sha256 | awk '{print $1}')"

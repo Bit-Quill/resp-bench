@@ -156,14 +156,13 @@ write_metadata() {
   # What Bundler actually resolved (the 4-space-indented specs entry in the
   # lockfile); empty if the Ruby engine was never built on this box.
   ruby_glide_resolved="$(sed -n 's/^    valkey-glide-rb (\([^)]*\))$/\1/p' "${REPO_DIR}/ruby/Gemfile.lock" 2>/dev/null | head -n1)"
-  # What PHP actually loaded (the same phpversion() the engine stamps on every
-  # result line as metadata.primary_driver_version); empty when the PHP
-  # extensions were not installed on this box.
+  # Versions PHP actually loaded (same phpversion() the engine reports as
+  # metadata.primary_driver_version); empty if the extensions are not installed.
   php_glide_resolved=""
   phpredis_resolved=""
   if command -v php >/dev/null 2>&1; then
-    php_glide_resolved="$(php -r 'echo phpversion("valkey_glide") ?: "";' 2>/dev/null || true)"
-    phpredis_resolved="$(php -r 'echo phpversion("redis") ?: "";' 2>/dev/null || true)"
+    { IFS= read -r php_glide_resolved; IFS= read -r phpredis_resolved; } < <(
+      php -r 'echo (phpversion("valkey_glide") ?: ""), "\n", (phpversion("redis") ?: ""), "\n";' 2>/dev/null || true)
   fi
 
   if command -v jq >/dev/null 2>&1; then
