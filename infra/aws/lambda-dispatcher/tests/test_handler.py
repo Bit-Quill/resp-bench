@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import handler  # noqa: E402
+from release_config import DRIVERS, release_matrix  # noqa: E402
 
 MODES = {"performance", "stability", "smoke"}
 STATES = {"DISPATCHED", "PROVISIONING", "STARTED", "COMPLETED", "FAILED", "DISPATCH_FAILED"}
@@ -33,12 +34,14 @@ class FakeCloudFormation:
 
     def __init__(self):
         self.stacks = {}
+        self.parameters = {}
         self.fail_create = False
 
     def create_stack(self, StackName, **kwargs):
         if self.fail_create:
             raise client_error("InsufficientCapabilitiesException")
         self.stacks[StackName] = "CREATE_IN_PROGRESS"
+        self.parameters[StackName] = {item["ParameterKey"]: item["ParameterValue"] for item in kwargs["Parameters"]}
 
     def describe_stacks(self, StackName):
         if StackName not in self.stacks:
@@ -81,6 +84,10 @@ def dispatcher(aws):
 
 def dispatch(dispatcher, **fields):
     return handler.handle(dispatcher, {"operation": "dispatch", "gem_version": "1.2.0.pre.rc1", "mode": "smoke", **fields})
+
+
+def dispatch_version(dispatcher, client, version, mode="smoke"):
+    return handler.handle(dispatcher, {"operation": "dispatch", "client": client, "client_version": version, "mode": mode})
 
 
 def status(dispatcher, run_id):
@@ -159,6 +166,10 @@ def test_status_response(dispatcher, aws, stack_status, run_metadata, expected):
     if stack_status:
         cloudformation.stacks[stack_name] = stack_status
     if run_metadata:
+        run_metadata = {
+            **run_metadata,
+            "clients": {"valkey_glide_ruby": {"requested": "1.2.0.pre.rc1", "resolved": "1.2.0.pre.rc1"}},
+        }
         s3.objects[f"{dispatched['results_prefix']}/run-metadata.json"] = json.dumps(run_metadata).encode()
 
     result = status(dispatcher, dispatched["run_id"])
@@ -182,3 +193,117 @@ def test_rejected_dispatch_reports_dispatch_failed(dispatcher, aws):
 @pytest.mark.parametrize("run_id", ["../x", "", "ruby-smoke-20261211-010203-abc123"])
 def test_status_of_bad_or_unknown_run_returns_only_an_error(dispatcher, run_id):
     assert set(status(dispatcher, run_id)) == {"error"}
+
+
+RELEASES = [
+    ("ruby", "1.2.0", "1.2.0.pre.rc1", "1.2.0", 1),
+    ("go", "v2.7.0", "v2.7.0-rc2", "2.7.0", 2),
+    ("java", "2.7.0", "2.7.0-rc2", "2.7.0", 2),
+    ("node", "2.7.0", "2.7.0-rc2", "2.7.0", 2),
+    ("python", "2.7.0", "2.7.0rc2", "2.7.0", 2),
+    ("csharp", "1.3.0", "1.3.0-rc2", "1.3.0", 2),
+    ("php", "1.3.0", "1.3.0-rc2", "1.3.0", 2),
+]
+
+
+@pytest.mark.parametrize("client, stable, candidate, base, rc", RELEASES)
+@pytest.mark.parametrize("mode", sorted(MODES))
+def test_versioned_dispatch(dispatcher, aws, client, stable, candidate, base, rc, mode):
+    cloudformation, s3 = aws
+    ruby_matrix, instance, cap = handler.RUN_MODES[mode]
+    for version, channel in ((stable, "release"), (candidate, f"rc/{base}-rc{rc}")):
+        result = dispatch_version(dispatcher, client, version, mode)
+        assert set(result) == DISPATCH_RESPONSE_FIELDS
+        assert result["state"] == "DISPATCHED"
+        assert result["run_id"].startswith(f"{client}-{mode}-")
+        assert result["results_prefix"] == f"runs/{client}/{base}/{channel}/{result['run_id']}"
+
+        parameters = cloudformation.parameters[f"resp-bench-{result['run_id']}"]
+        assert parameters["BenchmarkClient"] == client
+        assert parameters["ClientVersion"] == version
+        assert parameters["MatrixName"] == (ruby_matrix if client == "ruby" else f"release-{mode}")
+        assert parameters["InstanceType"] == instance
+        assert parameters["RuntimeCapMinutes"] == str(cap)
+        assert parameters.get("RubyClientVersion") == (version if client == "ruby" else None)
+
+        metadata = {"status": "succeeded", "clients": {f"valkey_glide_{client}": {"requested": version, "resolved": version}}}
+        s3.objects[f"{result['results_prefix']}/run-metadata.json"] = json.dumps(metadata).encode()
+        assert status(dispatcher, result["run_id"])["state"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("fields", [{"client": "ruby"}, {"client_version": "1.2.0"}, {"client": "ruby", "client_version": "1.2.0"}])
+def test_mixing_legacy_and_modern_ruby_fields_is_invalid(dispatcher, fields):
+    assert set(dispatch(dispatcher, **fields)) == {"error"}
+
+
+@pytest.mark.parametrize(
+    "client, version",
+    [
+        ("rust", "2.7.0"),
+        ("go", "2.7.0"),
+        ("node", "latest"),
+        ("python", "2.7.0-rc2"),
+        ("java", "2.7.0rc2"),
+        ("ruby", "1.2.0-rc1"),
+        ("php", "1.3.0-rc2/"),
+        ("csharp", None),
+    ],
+)
+def test_invalid_client_or_version(dispatcher, client, version):
+    assert set(dispatch_version(dispatcher, client, version)) == {"error"}
+
+
+@pytest.mark.parametrize(
+    "clients",
+    [
+        {},
+        {"valkey_glide_python": {"requested": "2.7.0rc2", "resolved": "2.7.0rc1"}},
+        {"valkey_glide_python": {"requested": "2.7.0rc1", "resolved": "2.7.0rc2"}},
+        {"valkey_glide_ruby": {"requested": "2.7.0rc2", "resolved": "2.7.0rc2"}},
+    ],
+)
+def test_success_requires_matching_version_for_the_requested_client(dispatcher, aws, clients):
+    _, s3 = aws
+    result = dispatch_version(dispatcher, "python", "2.7.0rc2")
+    metadata = {"status": "succeeded", "clients": clients}
+    s3.objects[f"{result['results_prefix']}/run-metadata.json"] = json.dumps(metadata).encode()
+
+    assert status(dispatcher, result["run_id"]) == {**result, "state": "FAILED", "failure_stage": "version"}
+
+
+def test_reads_ruby_records_written_before_the_interface_change(dispatcher, aws):
+    cloudformation, s3 = aws
+    result = dispatch(dispatcher)
+    cloudformation.stacks.clear()
+    record_key = f"dispatcher/runs/{result['run_id']}.json"
+    record = json.loads(s3.objects[record_key])
+    for key in ("client", "client_version"):
+        del record[key]
+    s3.objects[record_key] = json.dumps(record).encode()
+    s3.objects[f"{result['results_prefix']}/run-metadata.json"] = b'{"status": "succeeded"}'
+
+    assert status(dispatcher, result["run_id"]) == {**result, "state": "COMPLETED"}
+
+
+@pytest.mark.parametrize("client", DRIVERS)
+@pytest.mark.parametrize(
+    "mode, connections, iterations, profile",
+    [
+        ("smoke", [1, 4], 1, "default"),
+        ("performance", [1, 4, 8, 16], 3, "high-throughput"),
+        ("stability", [8], 1, "high-throughput"),
+    ],
+)
+def test_release_matrix(client, mode, connections, iterations, profile):
+    repo = Path(__file__).resolve().parents[4]
+    matrix = release_matrix(repo, client, mode)
+    drivers = [f"configs/drivers/{profile}/{DRIVERS[client]}.json"]
+    if client == "ruby" and mode == "performance":
+        drivers.append(f"configs/drivers/{profile}/redis-rb.json")
+
+    assert matrix["dimensions"] == {"connections": connections, "driver_config": drivers}
+    assert matrix["iterations"] == iterations
+    assert (repo / matrix["workload_template"]).is_file()
+    assert all((repo / driver).is_file() for driver in drivers)
+    if mode == "stability":
+        assert matrix["cpu_interval"] == 5

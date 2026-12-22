@@ -4,7 +4,11 @@ Description: >-
   resp-bench release dispatcher. A private, IAM-invoked Lambda (alias `live`)
   that creates a new benchmark stack per dispatch from the bundled
   infra/aws/benchmark.yaml, and reports its normalized state. Deploy with
-  infra/aws/release-dispatcher/deploy.sh.
+  infra/aws/lambda-dispatcher/deploy.sh.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
 
 Parameters:
 
@@ -38,10 +42,14 @@ Resources:
 
   # Role CloudFormation assumes to create, roll back and delete benchmark
   # stacks. Scoped to what benchmark.yaml declares: an instance role and
-  # profile named after a resp-bench-ruby-* stack, a security group, and one
+  # profile named after a supported client stack, a security group, and one
   # EC2 instance.
   BenchmarkStackRole:
     Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows CloudFormation to provision the disposable runner.
+        must: Scope role and instance profiles to supported client stack prefixes.
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -70,7 +78,14 @@ Resources:
                   - iam:DeleteRolePolicy
                   - iam:AttachRolePolicy
                   - iam:DetachRolePolicy
-                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-ruby-*"
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-ruby-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-go-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-java-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-node-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-python-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-csharp-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-php-*"
               - Effect: Allow
                 Action:
                   - iam:CreateInstanceProfile
@@ -78,10 +93,24 @@ Resources:
                   - iam:GetInstanceProfile
                   - iam:AddRoleToInstanceProfile
                   - iam:RemoveRoleFromInstanceProfile
-                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-ruby-*"
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-ruby-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-go-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-java-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-node-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-python-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-csharp-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/resp-bench-php-*"
               - Effect: Allow
                 Action: iam:PassRole
-                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-ruby-*"
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-ruby-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-go-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-java-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-node-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-python-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-csharp-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/resp-bench-php-*"
                 Condition:
                   StringEquals:
                     iam:PassedToService: ec2.amazonaws.com
@@ -106,6 +135,10 @@ Resources:
 
   DispatcherRole:
     Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets Lambda create benchmark stacks and track their results.
+        must: Scope stack access and result metadata reads to supported clients.
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -126,7 +159,14 @@ Resources:
                   - cloudformation:CreateStack
                   - cloudformation:DescribeStacks
                   - cloudformation:TagResource
-                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-ruby-*/*"
+                Resource:
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-ruby-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-go-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-java-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-node-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-python-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-csharp-*/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/resp-bench-php-*/*"
               - Effect: Allow
                 Action: iam:PassRole
                 Resource: !GetAtt BenchmarkStackRole.Arn
@@ -140,7 +180,14 @@ Resources:
                 Resource: !Sub "arn:aws:s3:::${ResultsBucket}/dispatcher/runs/*"
               - Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub "arn:aws:s3:::${ResultsBucket}/runs/ruby/*/run-metadata.json"
+                Resource:
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/ruby/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/go/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/java/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/node/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/python/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/csharp/*/run-metadata.json"
+                  - !Sub "arn:aws:s3:::${ResultsBucket}/runs/php/*/run-metadata.json"
               # Lets GetObject on a missing key return NoSuchKey instead of AccessDenied.
               - Effect: Allow
                 Action: s3:ListBucket
@@ -150,6 +197,12 @@ Resources:
                     s3:prefix:
                       - dispatcher/runs/*
                       - runs/ruby/*
+                      - runs/go/*
+                      - runs/java/*
+                      - runs/node/*
+                      - runs/python/*
+                      - runs/csharp/*
+                      - runs/php/*
 
   DispatcherFunction:
     Type: AWS::Lambda::Function

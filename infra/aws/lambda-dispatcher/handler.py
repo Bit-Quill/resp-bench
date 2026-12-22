@@ -1,10 +1,10 @@
-"""Release dispatcher Lambda: launches a resp-bench run for a published valkey-glide-rb version.
+"""Launch and track resp-bench runs for exact published GLIDE versions.
 
 Operations (the Lambda event's ``operation`` field):
 
 ``dispatch``
-    Input: ``gem_version`` (``X.Y.Z`` or ``X.Y.Z.pre.rcN``), ``mode`` (a key of
-    ``RUN_MODES``) and optional ``prefix`` (a short label for the run ID).
+    Input: ``client``, ``client_version``, ``mode`` and optional ``prefix``.
+    The original Ruby ``gem_version`` request is also supported.
     Creates a new benchmark CloudFormation stack from the bundled
     ``benchmark.yaml`` and returns without waiting. Every dispatch is a new,
     uniquely named run.
@@ -13,7 +13,7 @@ Operations (the Lambda event's ``operation`` field):
     Input: ``run_id``. Returns the normalized state.
 
 Each run has a record at ``s3://<bucket>/dispatcher/runs/<run_id>.json`` with its
-gem version, mode, stack name and results prefix.
+client version, mode, stack name and results prefix.
 """
 
 import json
@@ -22,37 +22,20 @@ import os
 import re
 import secrets
 import string
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
 from botocore.exceptions import ClientError
 
+from release_config import DRIVERS, RUN_MODES, metadata_key, split_version
+
 LOGGER = logging.getLogger()
 LOGGER.setLevel(logging.INFO)
 
-RUN_MODES = {
-    "smoke": {
-        "matrix": "ruby-glide-version-smoke",
-        "instance_type": "m5.large",
-        "runtime_cap_minutes": 60,
-    },
-    "performance": {
-        "matrix": "perf-ruby",
-        "instance_type": "c5.metal",
-        "runtime_cap_minutes": 180,
-    },
-    "stability": {
-        "matrix": "soak-ruby",
-        "instance_type": "m5.2xlarge",
-        "runtime_cap_minutes": 780,
-    },
-}
-
-GEM_VERSION_PATTERN = re.compile(r"^(\d+\.\d+\.\d+)(?:\.pre\.(rc\d+))?$")
-PREFIX_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
-RUN_ID_PATTERN = re.compile(r"^ruby-[a-z0-9-]+-\d{8}-\d{6}-[a-z0-9]{6}$")
+PREFIX_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,19}")
+RUN_ID_PATTERN = re.compile(rf"(?:{'|'.join(DRIVERS)})-[a-z0-9-]+-\d{{8}}-\d{{6}}-[a-z0-9]{{6}}", re.ASCII)
 RANDOM_ALPHABET = string.ascii_lowercase + string.digits
 
 RECORD_PREFIX = "dispatcher/runs"
@@ -101,42 +84,52 @@ class RunRecord:
     """Record linking a run ID to its benchmark stack and results."""
 
     run_id: str
-    gem_version: str
     mode: str
     stack_name: str
     results_prefix: str
     resp_bench_ref: str
     dispatched_at: str
     dispatch_state: str = DISPATCHED
+    gem_version: str = ""
+    client: str = ""
+    client_version: str = ""
 
 
 def validate_dispatch(event):
-    """Validate a dispatch event and return ``(gem_version, mode, prefix)``."""
-    gem_version = str(event.get("gem_version", ""))
-    mode = str(event.get("mode", ""))
-    prefix = str(event.get("prefix", ""))
-    if not GEM_VERSION_PATTERN.match(gem_version):
-        raise ValidationError("gem_version must look like X.Y.Z or X.Y.Z.pre.rcN")
-    if mode not in RUN_MODES:
+    """Normalize both dispatch forms to a client, version, mode and prefix."""
+    if "gem_version" in event:
+        if "client" in event or "client_version" in event:
+            raise ValidationError("use gem_version or client and client_version")
+        client, version = "ruby", event["gem_version"]
+    else:
+        client, version = event.get("client"), event.get("client_version")
+    if not isinstance(client, str) or not isinstance(version, str):
+        raise ValidationError("client and client_version must be strings")
+    try:
+        split_version(client, version)
+    except ValueError as error:
+        raise ValidationError(str(error)) from error
+
+    mode, prefix = event.get("mode"), event.get("prefix", "")
+    if not isinstance(mode, str) or mode not in RUN_MODES:
         raise ValidationError(f"mode must be one of {sorted(RUN_MODES)}")
-    if prefix and not PREFIX_PATTERN.match(prefix):
+    if not isinstance(prefix, str) or (prefix and not PREFIX_PATTERN.fullmatch(prefix)):
         raise ValidationError("prefix must be 1-20 lowercase letters, digits or hyphens")
-    return gem_version, mode, prefix
+    return client, version, mode, prefix
 
 
-def new_run_id(mode, prefix, now):
-    """Return a unique run ID: ``ruby-[prefix-]<mode>-YYYYMMDD-HHMMSS-<6 random>``."""
+def new_run_id(client, mode, prefix, now):
+    """Return a unique run ID with a client prefix."""
     label = f"{prefix}-{mode}" if prefix else mode
     suffix = "".join(secrets.choice(RANDOM_ALPHABET) for _ in range(6))
-    return f"ruby-{label}-{now:%Y%m%d-%H%M%S}-{suffix}"
+    return f"{client}-{label}-{now:%Y%m%d-%H%M%S}-{suffix}"
 
 
-def results_prefix(gem_version, run_id):
-    """Return the S3 results prefix, matching bench-aws.sh's version layout."""
-    base_version, prerelease = GEM_VERSION_PATTERN.match(gem_version).groups()
-    if prerelease:
-        return f"runs/ruby/{base_version}/rc/{base_version}-{prerelease}/{run_id}"
-    return f"runs/ruby/{base_version}/release/{run_id}"
+def results_prefix(client, version, run_id):
+    """Return the same release/RC layout for each client."""
+    base, rc = split_version(client, version)
+    channel = f"rc/{base}-rc{rc}" if rc is not None else "release"
+    return f"runs/{client}/{base}/{channel}/{run_id}"
 
 
 def normalize_state(stack_status, run_metadata):
@@ -171,18 +164,20 @@ class Dispatcher:
         self.clock = clock
 
     def dispatch(self, event):
-        """Create a new benchmark stack for the requested gem version and mode."""
-        gem_version, mode, prefix = validate_dispatch(event)
+        """Create a new benchmark stack for the requested release and mode."""
+        client, version, mode, prefix = validate_dispatch(event)
         now = self.clock()
-        run_id = new_run_id(mode, prefix, now)
+        run_id = new_run_id(client, mode, prefix, now)
         record = RunRecord(
             run_id=run_id,
-            gem_version=gem_version,
             mode=mode,
             stack_name=f"{STACK_NAME_PREFIX}{run_id}",
-            results_prefix=results_prefix(gem_version, run_id),
+            results_prefix=results_prefix(client, version, run_id),
             resp_bench_ref=self.config.resp_bench_ref,
             dispatched_at=now.isoformat(timespec="seconds"),
+            gem_version=version if client == "ruby" else "",
+            client=client,
+            client_version=version,
         )
         self._write_record(record)
         return self._create_stack(record)
@@ -190,7 +185,7 @@ class Dispatcher:
     def status(self, event):
         """Return the normalized state for a run ID."""
         run_id = str(event.get("run_id", ""))
-        if not RUN_ID_PATTERN.match(run_id):
+        if not RUN_ID_PATTERN.fullmatch(run_id):
             raise ValidationError("run_id is malformed")
         record = self._read_record(run_id)
         if record is None:
@@ -202,21 +197,28 @@ class Dispatcher:
         stack_status = stack["StackStatus"] if stack else None
         run_metadata = self._read_json(f"{record.results_prefix}/run-metadata.json")
         state, failure_stage = normalize_state(stack_status, run_metadata)
+        if state == COMPLETED and record.client:
+            installed = run_metadata.get("clients", {}).get(metadata_key(record.client), {})
+            if installed.get("requested") != record.client_version or installed.get("resolved") != record.client_version:
+                return response(record, FAILED, "version")
         return response(record, state, failure_stage)
 
     def _create_stack(self, record):
-        mode_settings = RUN_MODES[record.mode]
+        ruby_matrix, instance_type, runtime_cap = RUN_MODES[record.mode]
         parameters = {
             "JobId": record.run_id,
-            "MatrixName": mode_settings["matrix"],
-            "InstanceType": mode_settings["instance_type"],
+            "MatrixName": ruby_matrix if record.client == "ruby" else f"release-{record.mode}",
+            "InstanceType": instance_type,
             "RepoTag": record.resp_bench_ref,
             "RepoUrl": self.config.resp_bench_repo_url,
-            "RuntimeCapMinutes": str(mode_settings["runtime_cap_minutes"]),
+            "RuntimeCapMinutes": str(runtime_cap),
             "S3Bucket": self.config.results_bucket,
-            "RubyClientVersion": record.gem_version,
+            "BenchmarkClient": record.client,
+            "ClientVersion": record.client_version,
             "ResultsPrefix": record.results_prefix,
         }
+        if record.gem_version:
+            parameters["RubyClientVersion"] = record.gem_version
         try:
             self.cloudformation.create_stack(
                 StackName=record.stack_name,
@@ -231,7 +233,7 @@ class Dispatcher:
             )
         except ClientError as error:
             LOGGER.warning("create_stack failed for run %s: %s", record.run_id, error.response["Error"]["Code"])
-            self._write_record(RunRecord(**{**asdict(record), "dispatch_state": DISPATCH_FAILED}))
+            self._write_record(replace(record, dispatch_state=DISPATCH_FAILED))
             return response(record, DISPATCH_FAILED)
         return response(record, DISPATCHED)
 
@@ -260,12 +262,12 @@ class Dispatcher:
 
     def _read_json(self, key):
         try:
-            body = self.s3.get_object(Bucket=self.config.results_bucket, Key=key)["Body"].read()
+            with self.s3.get_object(Bucket=self.config.results_bucket, Key=key)["Body"] as body:
+                return json.load(body)
         except ClientError as error:
             if error.response["Error"]["Code"] == "NoSuchKey":
                 return None
             raise
-        return json.loads(body)
 
 
 def response(record, state, failure_stage=None):
@@ -290,7 +292,8 @@ def lambda_handler(event, context):
 def handle(dispatcher, event):
     """Run one operation and convert validation failures into an error response."""
     operations = {"dispatch": dispatcher.dispatch, "status": dispatcher.status}
-    operation = operations.get(event.get("operation"))
+    operation_name = event.get("operation") if isinstance(event, dict) else None
+    operation = operations.get(operation_name) if isinstance(operation_name, str) else None
     if operation is None:
         return {"error": "operation must be dispatch or status"}
     try:

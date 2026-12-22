@@ -29,6 +29,7 @@
 #   AWS_REGION, STACK_NAME, CFN_SIGNAL_RESOURCE, CFN_INSTANCE_ID, REPO_DIR,
 #   VALKEY_GLIDE_RUBY_VERSION (consumed by ruby/Gemfile via `make ruby-run`;
 #   recorded in run-metadata.json),
+#   RESP_BENCH_CLIENT and RESP_BENCH_CLIENT_VERSION for dispatcher runs,
 #   RESULTS_PREFIX (S3 key prefix under runs/; default runs/<JOB_ID>)
 
 set -uo pipefail
@@ -49,6 +50,9 @@ STACK_NAME="${STACK_NAME:-}"
 CFN_SIGNAL_RESOURCE="${CFN_SIGNAL_RESOURCE:-BenchmarkInstance}"
 CFN_INSTANCE_ID="${CFN_INSTANCE_ID:-}"
 VALKEY_GLIDE_RUBY_VERSION="${VALKEY_GLIDE_RUBY_VERSION:-}"
+RESP_BENCH_CLIENT="${RESP_BENCH_CLIENT:-}"
+RESP_BENCH_CLIENT_VERSION="${RESP_BENCH_CLIENT_VERSION:-}"
+RESP_BENCH_RESOLVED_VERSION=""
 
 MATRIX_PATH="configs/matrices/${MATRIX_NAME}.json"
 STAGE_DIR="/opt/resp-bench-runs/${JOB_ID}"
@@ -107,7 +111,8 @@ upload_bundle() {
   # Best-effort capture of the boot/provision log for post-mortem.
   cp /var/log/cloud-init-output.log "${LOGS_DIR}/cloud-init-output.log" 2>/dev/null || true
   log "uploading bundle to ${S3_PREFIX}"
-  if aws s3 cp --region "${AWS_REGION}" --recursive "${STAGE_DIR}/" "${S3_PREFIX}"; then
+  if aws s3 cp --region "${AWS_REGION}" --recursive "${STAGE_DIR}/" "${S3_PREFIX}" --exclude 'run-metadata.json' &&
+      aws s3 cp --region "${AWS_REGION}" "${METADATA_FILE}" "${S3_PREFIX}run-metadata.json"; then
     UPLOADED=1
     log "upload complete"
   else
@@ -146,13 +151,17 @@ trap on_exit EXIT
 # ─────────────────────────────────────────────────────────────────────────────
 write_metadata() {
   # write_metadata <status>
-  local status="$1" end_ts git_sha valkey_version ruby_glide_resolved
+  local status="$1" end_ts git_sha valkey_version client_key requested resolved
   end_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   git_sha="$(git -C "${REPO_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
   valkey_version="$("${REPO_DIR}/work/valkey/bin/valkey-server" --version 2>/dev/null | head -n1 || echo unknown)"
-  # What Bundler actually resolved (the 4-space-indented specs entry in the
-  # lockfile); empty if the Ruby engine was never built on this box.
-  ruby_glide_resolved="$(sed -n 's/^    valkey-glide-rb (\([^)]*\))$/\1/p' "${REPO_DIR}/ruby/Gemfile.lock" 2>/dev/null | head -n1)"
+  client_key="valkey_glide_${RESP_BENCH_CLIENT:-ruby}"
+  requested="${RESP_BENCH_CLIENT_VERSION}"
+  resolved="${RESP_BENCH_RESOLVED_VERSION}"
+  if [ -z "${RESP_BENCH_CLIENT}" ]; then
+    requested="${VALKEY_GLIDE_RUBY_VERSION}"
+    resolved="$(sed -n 's/^    valkey-glide-rb (\([^)]*\))$/\1/p' "${REPO_DIR}/ruby/Gemfile.lock" 2>/dev/null | head -n1)"
+  fi
 
   if command -v jq >/dev/null 2>&1; then
     jq -n \
@@ -167,8 +176,9 @@ write_metadata() {
       --arg az "${AVAILABILITY_ZONE}" \
       --arg ami_id "${AMI_ID}" \
       --arg valkey_version "${valkey_version}" \
-      --arg ruby_glide_requested "${VALKEY_GLIDE_RUBY_VERSION}" \
-      --arg ruby_glide_resolved "${ruby_glide_resolved}" \
+      --arg client_key "${client_key}" \
+      --arg requested "${requested}" \
+      --arg resolved "${resolved}" \
       --arg s3_prefix "${S3_PREFIX}" \
       --arg sweep_rc "${SWEEP_RC}" \
       --arg start "${START_TS}" \
@@ -181,7 +191,7 @@ write_metadata() {
         git_sha: $git_sha,
         sweep_exit_code: $sweep_rc,
         server: { valkey_version: $valkey_version },
-        clients: { valkey_glide_ruby: { requested: $ruby_glide_requested, resolved: $ruby_glide_resolved } },
+        clients: { ($client_key): { requested: $requested, resolved: $resolved } },
         s3_prefix: $s3_prefix,
         aws: { region: $region, instance_id: $instance_id, instance_type: $instance_type, availability_zone: $az, ami_id: $ami_id },
         timing: { start: $start, end: $end }
@@ -190,7 +200,7 @@ write_metadata() {
     # Fallback if jq is somehow unavailable.
     printf '{"job_id":"%s","status":"%s","matrix":"%s","repo_tag":"%s","git_sha":"%s","ruby_glide_requested":"%s","ruby_glide_resolved":"%s","s3_prefix":"%s","sweep_exit_code":"%s","instance_type":"%s","availability_zone":"%s","ami_id":"%s","region":"%s","start":"%s","end":"%s"}\n' \
       "${JOB_ID}" "${status}" "${MATRIX_NAME}" "${REPO_TAG}" "${git_sha}" \
-      "${VALKEY_GLIDE_RUBY_VERSION}" "${ruby_glide_resolved}" "${S3_PREFIX}" "${SWEEP_RC}" \
+      "${requested}" "${resolved}" "${S3_PREFIX}" "${SWEEP_RC}" \
       "${INSTANCE_TYPE}" "${AVAILABILITY_ZONE}" "${AMI_ID}" "${AWS_REGION}" "${START_TS}" "${end_ts}" \
       > "${METADATA_FILE}"
   fi
@@ -214,6 +224,20 @@ export HOME
 if [ -f "${REPO_DIR}/.resp-bench-env" ]; then
   # shellcheck source=/dev/null
   . "${REPO_DIR}/.resp-bench-env"
+fi
+
+if [ -n "${RESP_BENCH_CLIENT}" ]; then
+  RESP_BENCH_RESOLVED_VERSION=$(cat "${REPO_DIR}/.resp-bench-client-version") || exit 1
+  if [ "${RESP_BENCH_RESOLVED_VERSION}" != "${RESP_BENCH_CLIENT_VERSION}" ]; then
+    log "ERROR: selected client version could not be verified"
+    exit 1
+  fi
+  export RESP_BENCH_RESOLVED_VERSION
+  if [ "${RESP_BENCH_CLIENT}" != ruby ]; then
+    MATRIX_PATH="${STAGE_DIR}/release-matrix.json"
+    python infra/aws/lambda-dispatcher/release_config.py "${REPO_DIR}" "${RESP_BENCH_CLIENT}" \
+      "${MATRIX_NAME#release-}" > "${MATRIX_PATH}" || exit 1
+  fi
 fi
 
 # (1) Hard runtime cap — self-terminate after N minutes no matter what.
@@ -251,10 +275,11 @@ SIGNALLED=1
 #     --run-id). We do NOT abort on failure: the trap must still upload + the
 #     honest exit code is recorded in the metadata.
 log "running sweep: matrix=${MATRIX_PATH} -> ${RESULTS_DIR}"
-make benchmark-matrix \
-  MATRIX="${MATRIX_PATH}" \
-  OUTPUT_DIR="${RESULTS_DIR}" \
-  SERVER_HOST=127.0.0.1
+if [ -n "${RESP_BENCH_CLIENT}" ]; then
+  python scripts/run_benchmark_matrix.py --matrix "${MATRIX_PATH}" --output-dir "${RESULTS_DIR}" --server-host 127.0.0.1
+else
+  make benchmark-matrix MATRIX="${MATRIX_PATH}" OUTPUT_DIR="${RESULTS_DIR}" SERVER_HOST=127.0.0.1
+fi
 SWEEP_RC=$?
 log "sweep finished with exit code ${SWEEP_RC}"
 

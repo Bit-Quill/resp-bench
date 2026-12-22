@@ -72,7 +72,7 @@ Parameters:
     Default: valkey-glide-resp-bench
     Description: >-
       Destination S3 bucket. Results land under s3://<bucket>/runs/<JobId>/.
-      The instance role is scoped to s3:PutObject on runs/* of this bucket only.
+      The instance role can only upload objects under the run's prefix.
 
   RubyClientVersion:
     Type: String
@@ -90,6 +90,19 @@ Parameters:
     ConstraintDescription: >-
       must be a gem version made of dot/hyphen-separated alphanumeric segments
       (e.g. 1.0.0 or 1.1.0.pre.rc2).
+
+  BenchmarkClient:
+    Type: String
+    Default: ""
+    AllowedValues: ["", ruby, go, java, node, python, csharp, php]
+    Description: GLIDE client selected by the dispatcher. Empty selects the original benchmark path.
+
+  ClientVersion:
+    Type: String
+    Default: ""
+    MaxLength: 64
+    AllowedPattern: '^(v?[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+|rc[0-9]+|\.pre\.rc[0-9]+)?)?$'
+    Description: Exact published package version for BenchmarkClient.
 
   ResultsPrefix:
     Type: String
@@ -155,7 +168,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: s3:PutObject
-                Resource: !Sub "arn:aws:s3:::${S3Bucket}/runs/*"
+                Resource: !If
+                  - DefaultResultsPrefix
+                  - !Sub "arn:aws:s3:::${S3Bucket}/runs/${JobId}/*"
+                  - !Sub "arn:aws:s3:::${S3Bucket}/${ResultsPrefix}/*"
         - PolicyName: SignalOwnStack
           PolicyDocument:
             Version: "2012-10-17"
@@ -194,6 +210,10 @@ Resources:
 
   BenchmarkInstance:
     Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Builds and runs the requested benchmark on a disposable host.
+        must: Verify the selected client package before signalling readiness.
     CreationPolicy:
       ResourceSignal:
         # Blocks stack creation until run-remote.sh signals SUCCESS (server up
@@ -273,6 +293,8 @@ Resources:
           # (where `make ruby-run` re-runs ruby-build), so both resolve the same
           # exact version. AllowedPattern restricts it to safe characters.
           export VALKEY_GLIDE_RUBY_VERSION="${RubyClientVersion}"
+          export RESP_BENCH_CLIENT="${BenchmarkClient}"
+          export RESP_BENCH_CLIENT_VERSION="${ClientVersion}"
 
           # Cloud-agnostic toolchain install + engine build + cache warm-up.
           export REPO_DIR

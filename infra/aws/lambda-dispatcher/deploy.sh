@@ -2,7 +2,7 @@
 # Deploy the resp-bench release dispatcher from a git revision.
 #
 # Usage:
-#   infra/aws/release-dispatcher/deploy.sh [--ref <git-ref>] [--resp-bench-ref <branch|tag>]
+#   infra/aws/lambda-dispatcher/deploy.sh [--ref <git-ref>] [--resp-bench-ref <branch|tag>]
 #       [--bucket <name>] [--stack-name <name>] [--dry-run]
 #
 #   --ref                dispatcher revision to deploy (default: origin/main)
@@ -59,9 +59,10 @@ prepare_build() {
   local revision="$1"
   WORKTREE_DIR="$(mktemp -d)/dispatcher"
   git -C "${REPO_ROOT}" worktree add --detach "${WORKTREE_DIR}" "${revision}" >/dev/null
-  local dispatcher_dir="${WORKTREE_DIR}/infra/aws/release-dispatcher"
+  local dispatcher_dir="${WORKTREE_DIR}/infra/aws/lambda-dispatcher"
   mkdir -p "${dispatcher_dir}/build"
-  cp "${dispatcher_dir}/handler.py" "${WORKTREE_DIR}/infra/aws/benchmark.yaml" "${dispatcher_dir}/build/"
+  cp "${dispatcher_dir}/handler.py" "${dispatcher_dir}/release_config.py" \
+    "${WORKTREE_DIR}/infra/aws/benchmark.yaml" "${dispatcher_dir}/build/"
 }
 
 # build_commands <dispatcher-dir> <revision> — sets PACKAGE_CMD and DEPLOY_CMD.
@@ -96,14 +97,14 @@ main() {
   echo "Benchmark ref:       ${RESP_BENCH_REF}"
 
   if [ "${DRY_RUN}" -eq 1 ]; then
-    build_commands "<worktree>/infra/aws/release-dispatcher" "${revision}"
+    build_commands "<worktree>/infra/aws/lambda-dispatcher" "${revision}"
     printf '  %q' "${PACKAGE_CMD[@]}"; echo
     printf '  %q' "${DEPLOY_CMD[@]}"; echo
     return 0
   fi
 
   prepare_build "${revision}"
-  build_commands "${WORKTREE_DIR}/infra/aws/release-dispatcher" "${revision}"
+  build_commands "${WORKTREE_DIR}/infra/aws/lambda-dispatcher" "${revision}"
   "${PACKAGE_CMD[@]}"
   "${DEPLOY_CMD[@]}"
   aws cloudformation describe-stacks --region "${REGION}" --stack-name "${STACK_NAME}" \

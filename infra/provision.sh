@@ -124,6 +124,8 @@ env_add() {
 # BASE: common build tooling shared by every engine + the server build
 # ─────────────────────────────────────────────────────────────────────────────
 
+needs_engine() { [ -z "${RESP_BENCH_CLIENT:-}" ] || [ "${RESP_BENCH_CLIENT}" = "$1" ]; }
+
 log "installing base build tooling"
 if [ "${PKG}" = "dnf" ]; then
   # gcc/make/etc. for compiling the Valkey server and native gems.
@@ -146,33 +148,35 @@ fi
 #   hard-fail the build. See resp-bench Phase 0.5 (pom.xml pins java.version=21).
 # ═════════════════════════════════════════════════════════════════════════════
 
-log "LANGUAGE: Java — installing JDK 21 + Maven"
-if [ "${PKG}" = "dnf" ]; then
-  pkg_install java-21-amazon-corretto-devel maven -- openjdk-21-jdk maven
-else
-  pkg_install openjdk-21-jdk maven -- openjdk-21-jdk maven
-fi
+if needs_engine java; then
+  log "LANGUAGE: Java — installing JDK 21 + Maven"
+  if [ "${PKG}" = "dnf" ]; then
+    pkg_install java-21-amazon-corretto-devel maven -- openjdk-21-jdk maven
+  else
+    pkg_install openjdk-21-jdk maven -- openjdk-21-jdk maven
+  fi
 
-# JDK 21 may install alongside an older default JDK, so `mvn` can still pick up
-# a pre-21 java — and the pom's enforce-java-21 rule then hard-fails the build.
-# Pin JAVA_HOME/PATH to the 21 install explicitly and persist it via the env
-# snippet so the sweep-time rebuild (run-remote.sh) uses it too.
-JAVA21_HOME=""
-for d in /usr/lib/jvm/*corretto*21* /usr/lib/jvm/java-21* /usr/lib/jvm/jdk-21* \
-         /usr/lib/jvm/*-21-*; do
-  if [ -x "${d}/bin/javac" ]; then JAVA21_HOME="${d}"; break; fi
-done
-[ -n "${JAVA21_HOME}" ] || { err "JDK 21 not found under /usr/lib/jvm after install"; exit 1; }
-env_add "export JAVA_HOME=\"${JAVA21_HOME}\""
-env_add "export PATH=\"${JAVA21_HOME}/bin:\$PATH\""
-hash -r
+  # JDK 21 may install alongside an older default JDK, so `mvn` can still pick up
+  # a pre-21 java — and the pom's enforce-java-21 rule then hard-fails the build.
+  # Pin JAVA_HOME/PATH to the 21 install explicitly and persist it via the env
+  # snippet so the sweep-time rebuild (run-remote.sh) uses it too.
+  JAVA21_HOME=""
+  for d in /usr/lib/jvm/*corretto*21* /usr/lib/jvm/java-21* /usr/lib/jvm/jdk-21* \
+           /usr/lib/jvm/*-21-*; do
+    if [ -x "${d}/bin/javac" ]; then JAVA21_HOME="${d}"; break; fi
+  done
+  [ -n "${JAVA21_HOME}" ] || { err "JDK 21 not found under /usr/lib/jvm after install"; exit 1; }
+  env_add "export JAVA_HOME=\"${JAVA21_HOME}\""
+  env_add "export PATH=\"${JAVA21_HOME}/bin:\$PATH\""
+  hash -r
 
-# Maven may not be packaged in some dnf repos; ensure it exists.
-if ! command -v mvn >/dev/null 2>&1; then
-  pkg_install maven -- maven
+  # Maven may not be packaged in some dnf repos; ensure it exists.
+  if ! command -v mvn >/dev/null 2>&1; then
+    pkg_install maven -- maven
+  fi
+  java -version 2>&1 | sed 's/^/[provision]   /' || true
+  mvn -version 2>&1 | head -n2 | sed 's/^/[provision]   /' || true
 fi
-java -version 2>&1 | sed 's/^/[provision]   /' || true
-mvn -version 2>&1 | head -n2 | sed 's/^/[provision]   /' || true
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LANGUAGE: Ruby (3.2+ + bundler + dev headers) — engines: redis-rb,
@@ -182,17 +186,19 @@ mvn -version 2>&1 | head -n2 | sed 's/^/[provision]   /' || true
 #   `bundle install` needs network access (warmed below).
 # ═════════════════════════════════════════════════════════════════════════════
 
-log "LANGUAGE: Ruby — installing Ruby + bundler + dev headers"
-if ! command -v ruby >/dev/null 2>&1; then
-  pkg_install ruby ruby-devel rubygems -- ruby ruby-dev
-else
-  # Ensure dev headers are present even if ruby itself already is.
-  pkg_install ruby-devel -- ruby-dev || true
+if needs_engine ruby; then
+  log "LANGUAGE: Ruby — installing Ruby + bundler + dev headers"
+  if ! command -v ruby >/dev/null 2>&1; then
+    pkg_install ruby ruby-devel rubygems -- ruby ruby-dev
+  else
+    # Ensure dev headers are present even if ruby itself already is.
+    pkg_install ruby-devel -- ruby-dev || true
+  fi
+  if ! command -v bundle >/dev/null 2>&1 && ! ruby -e 'require "bundler"' >/dev/null 2>&1; then
+    ${SUDO} gem install --no-document bundler
+  fi
+  ruby -v 2>&1 | sed 's/^/[provision]   /' || true
 fi
-if ! command -v bundle >/dev/null 2>&1 && ! ruby -e 'require "bundler"' >/dev/null 2>&1; then
-  ${SUDO} gem install --no-document bundler
-fi
-ruby -v 2>&1 | sed 's/^/[provision]   /' || true
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LANGUAGE: .NET SDK (net10.0) — engines: stackexchange-redis,
@@ -200,30 +206,32 @@ ruby -v 2>&1 | sed 's/^/[provision]   /' || true
 #   Microsoft's official dotnet-install.sh, which is feed-independent.
 # ═════════════════════════════════════════════════════════════════════════════
 
-log "LANGUAGE: .NET — installing SDK channel ${DOTNET_CHANNEL}"
-# Choose an install dir we can actually write to.
-DOTNET_ROOT="${DOTNET_ROOT:-/usr/local/dotnet}"
-if ! mkdir -p "${DOTNET_ROOT}" 2>/dev/null; then
-  if [ -n "${SUDO}" ] && ${SUDO} mkdir -p "${DOTNET_ROOT}" 2>/dev/null; then
-    ${SUDO} chown "$(id -u):$(id -g)" "${DOTNET_ROOT}"
-  else
-    DOTNET_ROOT="${HOME}/.dotnet"
-    mkdir -p "${DOTNET_ROOT}"
+if needs_engine csharp; then
+  log "LANGUAGE: .NET — installing SDK channel ${DOTNET_CHANNEL}"
+  # Choose an install dir we can actually write to.
+  DOTNET_ROOT="${DOTNET_ROOT:-/usr/local/dotnet}"
+  if ! mkdir -p "${DOTNET_ROOT}" 2>/dev/null; then
+    if [ -n "${SUDO}" ] && ${SUDO} mkdir -p "${DOTNET_ROOT}" 2>/dev/null; then
+      ${SUDO} chown "$(id -u):$(id -g)" "${DOTNET_ROOT}"
+    else
+      DOTNET_ROOT="${HOME}/.dotnet"
+      mkdir -p "${DOTNET_ROOT}"
+    fi
   fi
+  if [ ! -x "${DOTNET_ROOT}/dotnet" ]; then
+    curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+    bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir "${DOTNET_ROOT}"
+    rm -f /tmp/dotnet-install.sh
+  else
+    log ".NET SDK already present at ${DOTNET_ROOT}"
+  fi
+  env_add "export DOTNET_ROOT=\"${DOTNET_ROOT}\""
+  env_add "export PATH=\"${DOTNET_ROOT}:${DOTNET_ROOT}/tools:\$PATH\""
+  # Opt out of first-run telemetry noise during unattended runs.
+  env_add "export DOTNET_CLI_TELEMETRY_OPTOUT=1"
+  env_add "export DOTNET_NOLOGO=1"
+  "${DOTNET_ROOT}/dotnet" --info 2>&1 | head -n3 | sed 's/^/[provision]   /' || true
 fi
-if [ ! -x "${DOTNET_ROOT}/dotnet" ]; then
-  curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-  bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir "${DOTNET_ROOT}"
-  rm -f /tmp/dotnet-install.sh
-else
-  log ".NET SDK already present at ${DOTNET_ROOT}"
-fi
-env_add "export DOTNET_ROOT=\"${DOTNET_ROOT}\""
-env_add "export PATH=\"${DOTNET_ROOT}:${DOTNET_ROOT}/tools:\$PATH\""
-# Opt out of first-run telemetry noise during unattended runs.
-env_add "export DOTNET_CLI_TELEMETRY_OPTOUT=1"
-env_add "export DOTNET_NOLOGO=1"
-"${DOTNET_ROOT}/dotnet" --info 2>&1 | head -n3 | sed 's/^/[provision]   /' || true
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LANGUAGE: Node.js (20+) — engines: valkey-glide-node, ioredis, iovalkey.
@@ -235,24 +243,26 @@ env_add "export DOTNET_NOLOGO=1"
 # ═════════════════════════════════════════════════════════════════════════════
 
 NODE_MAJOR="${NODE_MAJOR:-22}"
-log "LANGUAGE: Node.js — installing Node ${NODE_MAJOR} + npm"
-node_major_installed() {
-  command -v node >/dev/null 2>&1 &&
-    [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]
-}
-if ! node_major_installed; then
-  if [ "${PKG}" = "dnf" ]; then
-    curl -fsSL "https://rpm.nodesource.com/setup_${NODE_MAJOR}.x" | ${SUDO} bash -
-    pkg_install nodejs -- nodejs
+if needs_engine node; then
+  log "LANGUAGE: Node.js — installing Node ${NODE_MAJOR} + npm"
+  node_major_installed() {
+    command -v node >/dev/null 2>&1 &&
+      [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]
+  }
+  if ! node_major_installed; then
+    if [ "${PKG}" = "dnf" ]; then
+      curl -fsSL "https://rpm.nodesource.com/setup_${NODE_MAJOR}.x" | ${SUDO} bash -
+      pkg_install nodejs -- nodejs
+    else
+      curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | ${SUDO} bash -
+      pkg_install nodejs -- nodejs
+    fi
   else
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | ${SUDO} bash -
-    pkg_install nodejs -- nodejs
+    log "Node.js $(node -v) already present (>= 20)"
   fi
-else
-  log "Node.js $(node -v) already present (>= 20)"
+  node -v 2>&1 | sed 's/^/[provision]   /' || true
+  npm -v 2>&1 | sed 's/^/[provision]   /' || true
 fi
-node -v 2>&1 | sed 's/^/[provision]   /' || true
-npm -v 2>&1 | sed 's/^/[provision]   /' || true
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LANGUAGE: Python (3.9+ + pip) — used by the matrix orchestrator and graph
@@ -304,55 +314,41 @@ python --version 2>&1 | sed 's/^/[provision]   /' || true
 # the right toolchain automatically.
 # ═════════════════════════════════════════════════════════════════════════════
 
-log "LANGUAGE: Rust — installing protobuf-compiler + rustup toolchain"
-# protoc for the GLIDE glide-core build.
-pkg_install protobuf-compiler -- protobuf-compiler
+if needs_engine php; then
+  log "LANGUAGE: Rust — installing protobuf-compiler + rustup toolchain"
+  # protoc for the GLIDE glide-core build.
+  pkg_install protobuf-compiler -- protobuf-compiler
 
-# Install rustup non-interactively unless it is already present. Guard on
-# *rustup* specifically, not on any `cargo`: a distro-packaged cargo (dnf/apt)
-# ignores rust-toolchain.toml, so building against it would fail GLIDE's
-# `rust-version = "1.94.1"` MSRV. rustup is feed-independent and reads
-# rust-toolchain.toml to select the exact channel on first use; since
-# ~/.cargo/bin is prepended to PATH below, the rustup proxy shadows any distro
-# cargo.
-if ! command -v rustup >/dev/null 2>&1 && [ ! -x "${HOME}/.cargo/bin/rustup" ]; then
-  curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+  # Install rustup non-interactively unless it is already present. Guard on
+  # *rustup* specifically, not on any `cargo`: a distro-packaged cargo (dnf/apt)
+  # ignores rust-toolchain.toml, so building against it would fail GLIDE's
+  # `rust-version = "1.94.1"` MSRV. rustup is feed-independent and reads
+  # rust-toolchain.toml to select the exact channel on first use; since
+  # ~/.cargo/bin is prepended to PATH below, the rustup proxy shadows any distro
+  # cargo.
+  if ! command -v rustup >/dev/null 2>&1 && [ ! -x "${HOME}/.cargo/bin/rustup" ]; then
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+  fi
+  # rustup/cargo live under ~/.cargo/bin; expose them to this shell and downstream.
+  env_add "export PATH=\"\$HOME/.cargo/bin:\$PATH\""
+  hash -r
+  rustup --version 2>&1 | sed 's/^/[provision]   /' || true
 fi
-# rustup/cargo live under ~/.cargo/bin; expose them to this shell and downstream.
-env_add "export PATH=\"\$HOME/.cargo/bin:\$PATH\""
-hash -r
-rustup --version 2>&1 | sed 's/^/[provision]   /' || true
 
 # Clone the valkey-glide Rust client beside this repo so the path dependency
 # (../../valkey-glide/rust) resolves. Parameterised by env, defaulting to the
 # commit CI pins. Idempotent: fetch + checkout if the checkout already exists.
-GLIDE_REPO_URL="${GLIDE_REPO_URL:-https://github.com/valkey-io/valkey-glide.git}"
-GLIDE_COMMIT="${GLIDE_COMMIT:-0b46f0551b0656cb664fac39e4f9ce171f76a607}"
-GLIDE_CHECKOUT_DIR="${GLIDE_CHECKOUT_DIR:-$(cd "${REPO_DIR}/.." && pwd)/valkey-glide}"
-log "LANGUAGE: Rust — ensuring valkey-glide checkout at ${GLIDE_CHECKOUT_DIR} (${GLIDE_COMMIT})"
-if [ ! -d "${GLIDE_CHECKOUT_DIR}/.git" ]; then
-  git clone "${GLIDE_REPO_URL}" "${GLIDE_CHECKOUT_DIR}"
-fi
-git -C "${GLIDE_CHECKOUT_DIR}" fetch --depth 1 origin "${GLIDE_COMMIT}"
-git -C "${GLIDE_CHECKOUT_DIR}" checkout --detach "${GLIDE_COMMIT}"
-git -C "${GLIDE_CHECKOUT_DIR}" rev-parse --short HEAD 2>&1 | sed 's/^/[provision]   valkey-glide @ /' || true
-
-# ─────────────────────────────────────────────────────────────────────────────
-# FUTURE ENGINES (leave room — see resp-bench plan §5.5):
-#   Go (#14):      install the Go toolchain + `go mod download`
-#   PHP (#15):     pkg_install php php-cli composer -- php-cli composer
-# Add each as its own "LANGUAGE:" block above, mirroring the pattern.
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Make the env snippet available to interactive logins as well (best-effort).
-# ─────────────────────────────────────────────────────────────────────────────
-if [ -w /etc/profile.d ] || { [ -n "${SUDO}" ] && ${SUDO} test -w /etc; }; then
-  if [ -n "${SUDO}" ]; then
-    ${SUDO} cp "${ENV_FILE}" /etc/profile.d/resp-bench.sh 2>/dev/null || true
-  else
-    cp "${ENV_FILE}" /etc/profile.d/resp-bench.sh 2>/dev/null || true
+if [ -z "${RESP_BENCH_CLIENT:-}" ]; then
+  GLIDE_REPO_URL="${GLIDE_REPO_URL:-https://github.com/valkey-io/valkey-glide.git}"
+  GLIDE_COMMIT="${GLIDE_COMMIT:-0b46f0551b0656cb664fac39e4f9ce171f76a607}"
+  GLIDE_CHECKOUT_DIR="${GLIDE_CHECKOUT_DIR:-$(cd "${REPO_DIR}/.." && pwd)/valkey-glide}"
+  log "LANGUAGE: Rust — ensuring valkey-glide checkout at ${GLIDE_CHECKOUT_DIR} (${GLIDE_COMMIT})"
+  if [ ! -d "${GLIDE_CHECKOUT_DIR}/.git" ]; then
+    git clone "${GLIDE_REPO_URL}" "${GLIDE_CHECKOUT_DIR}"
   fi
+  git -C "${GLIDE_CHECKOUT_DIR}" fetch --depth 1 origin "${GLIDE_COMMIT}"
+  git -C "${GLIDE_CHECKOUT_DIR}" checkout --detach "${GLIDE_COMMIT}"
+  git -C "${GLIDE_CHECKOUT_DIR}" rev-parse --short HEAD 2>&1 | sed 's/^/[provision]   valkey-glide @ /' || true
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -378,7 +374,11 @@ fi
 # env file makes dotnet/etc. visible to the make sub-shells.
 # ─────────────────────────────────────────────────────────────────────────────
 
-if [ "${SKIP_WARM_CACHES:-0}" != "1" ]; then
+if [ -n "${RESP_BENCH_CLIENT:-}" ]; then
+  # shellcheck source=aws/lambda-dispatcher/provision-client.sh
+  . "${SCRIPT_DIR}/aws/lambda-dispatcher/provision-client.sh"
+  prepare_release_client
+elif [ "${SKIP_WARM_CACHES:-0}" != "1" ]; then
   # shellcheck source=/dev/null
   . "${ENV_FILE}"
   # Warm-up is a cache optimization, not a correctness gate — so each build is
@@ -400,6 +400,17 @@ if [ "${SKIP_WARM_CACHES:-0}" != "1" ]; then
   make -C "${REPO_DIR}" rust-build || log "WARNING: Rust warm-up build failed (see above)"
 else
   log "SKIP_WARM_CACHES=1 — skipping engine cache warm-up"
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Make the env snippet available to interactive logins as well (best-effort).
+# ─────────────────────────────────────────────────────────────────────────────
+if [ -w /etc/profile.d ] || { [ -n "${SUDO}" ] && ${SUDO} test -w /etc; }; then
+  if [ -n "${SUDO}" ]; then
+    ${SUDO} cp "${ENV_FILE}" /etc/profile.d/resp-bench.sh 2>/dev/null || true
+  else
+    cp "${ENV_FILE}" /etc/profile.d/resp-bench.sh 2>/dev/null || true
+  fi
 fi
 
 log "provisioning complete"

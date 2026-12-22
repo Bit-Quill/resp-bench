@@ -64,5 +64,5 @@ nodes-*.conf
 ruby/Gemfile.lock
 
 # Release dispatcher build output
-infra/aws/release-dispatcher/build/
-infra/aws/release-dispatcher/packaged.yaml
+infra/aws/lambda-dispatcher/build/
+infra/aws/lambda-dispatcher/packaged.yaml

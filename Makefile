@@ -292,7 +292,9 @@ SERVER?=localhost:6379
 METRICS_OUTPUT?=output/metrics.ndjson
 
 java-build:
-	cd java && mvn clean package -DskipTests
+	cd java && set -- -DskipTests && \
+		if [ -n "$${VALKEY_GLIDE_JAVA_VERSION:-}" ]; then set -- "$$@" "-Dvalkey-glide.version=$$VALKEY_GLIDE_JAVA_VERSION"; fi && \
+		mvn clean package "$$@"
 
 java-test:
 	cd java && mvn test

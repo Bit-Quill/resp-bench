@@ -107,6 +107,10 @@ infra/aws/bench-aws.sh deploy \
 > `valkey-cli`). That is expected and out of scope here: the run still uploads a
 > diagnosable bundle and self-terminates.
 
+### Dispatching a versioned run
+
+Use the [Lambda dispatcher](aws/lambda-dispatcher/README.md) to run smoke, performance, or stability against an exact published GLIDE package.
+
 ### Selecting a Ruby GLIDE version
 
 `--ruby-client-version <version>` picks the exact `valkey-glide-rb` gem the
@@ -212,7 +216,7 @@ infra/aws/bench-aws.sh delete resp-bench-<job_id>
 
 > There is intentionally **no watchdog Lambda** or auto-teardown. `delete-stack`
 > is a deliberate, documented manual step. Stacks launched by the
-> [release dispatcher](aws/release-dispatcher/README.md) are cleaned up the same way.
+> [release dispatcher](aws/lambda-dispatcher/README.md) are cleaned up the same way.
 
 To list every leftover shell:
 

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -133,8 +134,17 @@ func (c *GlideClient) Close() error {
 	return nil
 }
 
-// DriverVersion returns the GLIDE Go module version.
-func (c *GlideClient) DriverVersion() string { return "valkey-glide-go/v2.5.3" }
+// DriverVersion returns the GLIDE module linked into this binary.
+func (c *GlideClient) DriverVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/valkey-io/valkey-glide/go/v2" {
+				return "valkey-glide-go/" + dep.Version
+			}
+		}
+	}
+	return "unknown"
+}
 
 // SecondaryDriverVersion is unused for GLIDE.
 func (c *GlideClient) SecondaryDriverVersion() string { return "" }

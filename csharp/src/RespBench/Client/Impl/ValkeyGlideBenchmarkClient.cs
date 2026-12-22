@@ -34,6 +34,12 @@ public class ValkeyGlideBenchmarkClient : IBenchmarkClient
     {
         get
         {
+            if (Environment.GetEnvironmentVariable("RESP_BENCH_CLIENT") == "csharp" &&
+                Environment.GetEnvironmentVariable("RESP_BENCH_RESOLVED_VERSION") is string resolved)
+            {
+                return resolved;
+            }
+
             try
             {
                 return typeof(ConnectionMultiplexer).Assembly.GetName().Version?.ToString() ?? "0.9.0";
