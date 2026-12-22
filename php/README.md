@@ -57,8 +57,7 @@ cd php
 composer install
 ```
 
-If Composer is unavailable, the CLI falls back to a bundled minimal PSR-4
-autoloader (`php/vendor/autoload.php`), so `make php-run` / `make php-info` still work.
+If Composer is unavailable, the CLI uses its built-in PSR-4 autoloader. `make php-run` and `make php-info` work on a clean checkout.
 
 ## Usage
 

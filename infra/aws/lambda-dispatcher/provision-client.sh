@@ -30,10 +30,11 @@ prepare_release_client() {
         "${REPO_DIR}/csharp/src/RespBench/RespBench.csproj"
       ;;
     php)
-      pkg_install php8.4-cli php8.4-devel php8.4-bcmath php8.4-mbstring php8.4-xml \
+      pkg_install php8.4-cli php8.4-devel php8.4-bcmath php8.4-mbstring php8.4-xml php8.4-process \
         autoconf automake libtool unzip libffi-devel protobuf-c-devel protobuf-c-compiler -- \
         php-cli php-dev php-bcmath php-mbstring php-xml autoconf automake libtool unzip \
         libffi-dev libprotobuf-c-dev protobuf-c-compiler
+      php -r 'if (!function_exists("pcntl_fork")) { fwrite(STDERR, "PHP process control is required for the benchmark\n"); exit(1); }'
       rustup default stable
       cargo install --locked cbindgen
       curl -fsSL https://github.com/php/pie/releases/latest/download/pie.phar -o "${REPO_DIR}/pie.phar"

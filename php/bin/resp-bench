@@ -3,21 +3,21 @@
 
 declare(strict_types=1);
 
-// Prefer composer's autoloader; fall back to the minimal PSR-4 autoloader.
-$autoloaders = [
-    __DIR__ . '/../vendor/autoload.php',
-];
-$loaded = false;
-foreach ($autoloaders as $file) {
-    if (is_file($file)) {
-        require $file;
-        $loaded = true;
-        break;
-    }
-}
-if (!$loaded) {
-    fwrite(STDERR, "Autoloader not found. Run `composer install` in php/.\n");
-    exit(2);
+$composer = __DIR__ . '/../vendor/autoload.php';
+if (is_file($composer)) {
+    require $composer;
+} else {
+    spl_autoload_register(static function (string $class): void {
+        $prefix = 'RespBench\\';
+        if (!str_starts_with($class, $prefix)) {
+            return;
+        }
+
+        $path = __DIR__ . '/../src/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+        if (is_file($path)) {
+            require $path;
+        }
+    });
 }
 
 exit((new RespBench\Cli())->run($argv));

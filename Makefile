@@ -468,7 +468,7 @@ php-build:
 	cd php && if command -v composer >/dev/null 2>&1; then \
 		composer install --no-interaction --prefer-dist --optimize-autoloader; \
 	else \
-		echo "composer not found; using the bundled minimal autoloader (php/vendor/autoload.php)"; \
+		echo "composer not found; using the CLI's minimal autoloader"; \
 	fi
 
 php-test:
