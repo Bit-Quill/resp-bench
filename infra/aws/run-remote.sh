@@ -29,6 +29,7 @@
 #   AWS_REGION, STACK_NAME, CFN_SIGNAL_RESOURCE, CFN_INSTANCE_ID, REPO_DIR,
 #   VALKEY_GLIDE_RUBY_VERSION (consumed by ruby/Gemfile via `make ruby-run`;
 #   recorded in run-metadata.json),
+#   RESP_BENCH_PLACEMENT_MODE (auto or required),
 #   RESULTS_PREFIX (S3 key prefix under runs/; default runs/<JOB_ID>)
 
 set -uo pipefail
@@ -64,6 +65,8 @@ START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SIGNALLED=0
 UPLOADED=0
 SWEEP_RC=""
+PLACEMENT_MODE="${RESP_BENCH_PLACEMENT_MODE:-auto}"
+PLACEMENT_JSON="null"
 
 mkdir -p "${RESULTS_DIR}" "${GRAPHS_DIR}" "${LOGS_DIR}"
 
@@ -107,7 +110,8 @@ upload_bundle() {
   # Best-effort capture of the boot/provision log for post-mortem.
   cp /var/log/cloud-init-output.log "${LOGS_DIR}/cloud-init-output.log" 2>/dev/null || true
   log "uploading bundle to ${S3_PREFIX}"
-  if aws s3 cp --region "${AWS_REGION}" --recursive "${STAGE_DIR}/" "${S3_PREFIX}"; then
+  if aws s3 cp --region "${AWS_REGION}" --recursive "${STAGE_DIR}/" "${S3_PREFIX}" --exclude 'run-metadata.json' &&
+      aws s3 cp --region "${AWS_REGION}" "${METADATA_FILE}" "${S3_PREFIX}run-metadata.json"; then
     UPLOADED=1
     log "upload complete"
   else
@@ -123,18 +127,13 @@ upload_bundle() {
 on_exit() {
   local rc=$?
   log "EXIT trap (rc=${rc}); ensuring results are uploaded and box terminates"
-  # If we never reached the healthy-signal point, tell CFN we failed so the
-  # stack rolls back promptly instead of timing out.
+  if [ "${UPLOADED}" -eq 0 ]; then
+    [ -s "${METADATA_FILE}" ] || write_metadata "aborted"
+    upload_bundle
+  fi
+  # Upload diagnostics before FAILURE can trigger rollback and terminate the host.
   if [ "${SIGNALLED}" -eq 0 ]; then
     cfn_signal FAILURE
-    SIGNALLED=1
-  fi
-  # Only synthesize "aborted" metadata if the normal path never uploaded a
-  # bundle (with its honest succeeded/failed status). Otherwise leave the good
-  # bundle untouched.
-  if [ "${UPLOADED}" -eq 0 ]; then
-    write_metadata "aborted"
-    upload_bundle
   fi
   log "self-terminating via 'shutdown -h now'"
   shutdown -h now || sudo shutdown -h now || true
@@ -171,6 +170,8 @@ write_metadata() {
       --arg ruby_glide_resolved "${ruby_glide_resolved}" \
       --arg s3_prefix "${S3_PREFIX}" \
       --arg sweep_rc "${SWEEP_RC}" \
+      --arg placement_mode "${PLACEMENT_MODE}" \
+      --argjson placement "${PLACEMENT_JSON}" \
       --arg start "${START_TS}" \
       --arg end "${end_ts}" \
       '{
@@ -180,6 +181,7 @@ write_metadata() {
         repo_tag: $repo_tag,
         git_sha: $git_sha,
         sweep_exit_code: $sweep_rc,
+        placement: ($placement // {requested_mode: $placement_mode}),
         server: { valkey_version: $valkey_version },
         clients: { valkey_glide_ruby: { requested: $ruby_glide_requested, resolved: $ruby_glide_resolved } },
         s3_prefix: $s3_prefix,
@@ -188,10 +190,10 @@ write_metadata() {
       }' > "${METADATA_FILE}" 2>/dev/null || true
   else
     # Fallback if jq is somehow unavailable.
-    printf '{"job_id":"%s","status":"%s","matrix":"%s","repo_tag":"%s","git_sha":"%s","ruby_glide_requested":"%s","ruby_glide_resolved":"%s","s3_prefix":"%s","sweep_exit_code":"%s","instance_type":"%s","availability_zone":"%s","ami_id":"%s","region":"%s","start":"%s","end":"%s"}\n' \
+    printf '{"job_id":"%s","status":"%s","matrix":"%s","repo_tag":"%s","git_sha":"%s","ruby_glide_requested":"%s","ruby_glide_resolved":"%s","s3_prefix":"%s","sweep_exit_code":"%s","instance_type":"%s","availability_zone":"%s","ami_id":"%s","region":"%s","start":"%s","end":"%s","placement":%s}\n' \
       "${JOB_ID}" "${status}" "${MATRIX_NAME}" "${REPO_TAG}" "${git_sha}" \
       "${VALKEY_GLIDE_RUBY_VERSION}" "${ruby_glide_resolved}" "${S3_PREFIX}" "${SWEEP_RC}" \
-      "${INSTANCE_TYPE}" "${AVAILABILITY_ZONE}" "${AMI_ID}" "${AWS_REGION}" "${START_TS}" "${end_ts}" \
+      "${INSTANCE_TYPE}" "${AVAILABILITY_ZONE}" "${AMI_ID}" "${AWS_REGION}" "${START_TS}" "${end_ts}" "${PLACEMENT_JSON}" \
       > "${METADATA_FILE}"
   fi
 }
@@ -221,9 +223,17 @@ log "scheduling runtime cap: shutdown -h +${RUNTIME_CAP_MINUTES}"
 shutdown -h "+${RUNTIME_CAP_MINUTES}" "resp-bench runtime cap reached" \
   || sudo shutdown -h "+${RUNTIME_CAP_MINUTES}" || log "WARNING: could not schedule runtime cap"
 
-# (2) Start the server and confirm PING.
+# (2) Verify placement before starting the server. Both launchers inherit it.
+placement=(python infra/aws/placement.py)
+PLACEMENT_JSON="$("${placement[@]}" prepare "${PLACEMENT_MODE}")"
+placement_rc=$?
+PLACEMENT_JSON="${PLACEMENT_JSON:-null}"
+log "placement: ${PLACEMENT_JSON}"
+[ "${placement_rc}" -eq 0 ] || exit "${placement_rc}"
+placed=("${placement[@]}" run "${PLACEMENT_JSON}")
+
 log "starting Valkey server"
-make server-standalone-start
+"${placed[@]}" server make server-standalone-start || exit 1
 CLI="${REPO_DIR}/work/valkey/bin/valkey-cli"
 log "probing server readiness (PING)"
 PING_OK=0
@@ -235,12 +245,11 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if [ "${PING_OK}" -ne 1 ]; then
-  log "ERROR: server did not become ready; signalling FAILURE and aborting"
-  cfn_signal FAILURE
-  SIGNALLED=1
+  log "ERROR: server did not become ready"
   exit 1   # → EXIT trap uploads diagnostics and terminates
 fi
-log "server is up (PONG)"
+"${placement[@]}" verify-server "${PLACEMENT_JSON}" work/valkey-6379.pid || exit 1
+log "server is up (PONG) with verified CPU affinity"
 
 # (3) Provisioning + server are healthy — unblock `deploy`.
 cfn_signal SUCCESS
@@ -251,7 +260,7 @@ SIGNALLED=1
 #     --run-id). We do NOT abort on failure: the trap must still upload + the
 #     honest exit code is recorded in the metadata.
 log "running sweep: matrix=${MATRIX_PATH} -> ${RESULTS_DIR}"
-make benchmark-matrix \
+"${placed[@]}" client make benchmark-matrix \
   MATRIX="${MATRIX_PATH}" \
   OUTPUT_DIR="${RESULTS_DIR}" \
   SERVER_HOST=127.0.0.1

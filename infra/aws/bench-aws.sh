@@ -32,6 +32,8 @@
 #                           smallest shipped matrix, used as a smoke run).
 #                           REQUIRE this explicitly for large sweeps.
 #   --instance-type <t>     EC2 instance type (default: m5.large).
+#   --placement-mode <m>    auto (default) or required. Required verifies separate
+#                           physical cores and memory binding on one NUMA node.
 #   --repo-tag <ref>        Git ref to check out (default: main).
 #   --repo-url <url>        Fork URL (default: Bit-Quill/resp-bench).
 #   --runtime-cap <min>     Hard runtime cap in minutes (default: 180).
@@ -62,6 +64,7 @@ readonly TEMPLATE="${SCRIPT_DIR}/benchmark.yaml"
 # ─────────────────────────────────────────────────────────────────────────────
 MATRIX="valkey-glide-basic-multiclients"
 INSTANCE_TYPE="m5.large"
+PLACEMENT_MODE="auto"
 REPO_TAG="main"
 REPO_URL="https://github.com/Bit-Quill/resp-bench.git"
 RUNTIME_CAP="180"
@@ -130,6 +133,8 @@ cmd_deploy() {
     case "$1" in
       --matrix)        MATRIX="$2"; shift 2 ;;
       --instance-type) INSTANCE_TYPE="$2"; shift 2 ;;
+      --placement-mode)
+        require_value "$1" "$#"; PLACEMENT_MODE="$2"; shift 2 ;;
       --repo-tag)      REPO_TAG="$2"; shift 2 ;;
       --repo-url)      REPO_URL="$2"; shift 2 ;;
       --runtime-cap)   RUNTIME_CAP="$2"; shift 2 ;;
@@ -144,6 +149,8 @@ cmd_deploy() {
   done
 
   # Validate before any AWS call (dry runs included).
+  [[ "${PLACEMENT_MODE}" = auto || "${PLACEMENT_MODE}" = required ]] \
+    || die "invalid --placement-mode '${PLACEMENT_MODE}' (expected auto or required)"
   [[ "${RUBY_CLIENT_VERSION}" =~ ${RUBY_CLIENT_VERSION_PATTERN} ]] \
     || die "invalid --ruby-client-version '${RUBY_CLIENT_VERSION}' (expected e.g. 1.0.0 or 1.1.0.pre.rc2)"
 
@@ -187,6 +194,7 @@ cmd_deploy() {
       "JobId=${job_id}"
       "MatrixName=${MATRIX}"
       "InstanceType=${INSTANCE_TYPE}"
+      "PlacementMode=${PLACEMENT_MODE}"
       "RepoTag=${REPO_TAG}"
       "RepoUrl=${REPO_URL}"
       "RuntimeCapMinutes=${RUNTIME_CAP}"

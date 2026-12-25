@@ -33,12 +33,14 @@ class FakeCloudFormation:
 
     def __init__(self):
         self.stacks = {}
+        self.parameters = {}
         self.fail_create = False
 
     def create_stack(self, StackName, **kwargs):
         if self.fail_create:
             raise client_error("InsufficientCapabilitiesException")
         self.stacks[StackName] = "CREATE_IN_PROGRESS"
+        self.parameters[StackName] = {item["ParameterKey"]: item["ParameterValue"] for item in kwargs["Parameters"]}
 
     def describe_stacks(self, StackName):
         if StackName not in self.stacks:
@@ -98,6 +100,13 @@ def test_dispatch_response(dispatcher, mode):
     assert set(result) == DISPATCH_RESPONSE_FIELDS
     assert result["state"] == "DISPATCHED"
     assert RUN_ID_FORMAT.match(result["run_id"])
+
+
+@pytest.mark.parametrize("mode, placement", [("performance", "required"), ("smoke", "auto"), ("stability", "auto")])
+def test_dispatcher_selects_placement_mode(dispatcher, aws, mode, placement):
+    result = dispatch(dispatcher, mode=mode)
+
+    assert aws[0].parameters[f"resp-bench-{result['run_id']}"]["PlacementMode"] == placement
 
 
 def test_prefix_labels_the_run_id(dispatcher):
