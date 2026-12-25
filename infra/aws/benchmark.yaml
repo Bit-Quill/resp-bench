@@ -58,6 +58,12 @@ Parameters:
       size. For a fidelity-grade sweep use a dedicated/metal type (e.g.
       m5.metal or c5.metal) and pin the CPU model for run-to-run comparability.
 
+  PlacementMode:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, required]
+    Description: Require separate physical cores and memory binding for release baselines.
+
   RuntimeCapMinutes:
     Type: Number
     Default: 180
@@ -213,7 +219,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: Builds and runs the requested benchmark on a disposable host.
-        must: Verify the selected client package before signalling readiness.
+        must: Verify the selected client package and required NUMA placement before signalling readiness.
     CreationPolicy:
       ResourceSignal:
         # Blocks stack creation until run-remote.sh signals SUCCESS (server up
@@ -287,6 +293,13 @@ Resources:
 
           REPO_DIR=/opt/resp-bench
           git clone --depth 1 --branch "${RepoTag}" "${RepoUrl}" "$REPO_DIR"
+          export RESP_BENCH_PLACEMENT_MODE="${PlacementMode}"
+          if [ -f "$REPO_DIR/infra/aws/placement.py" ]; then
+            dnf install -y numactl || echo "numactl could not be installed" >&2
+          elif [ "$RESP_BENCH_PLACEMENT_MODE" = required ]; then
+            echo "The selected runner ref does not support required NUMA placement" >&2
+            false  # Upload the provisioning diagnostic before rolling back.
+          fi
 
           # Selected Ruby GLIDE gem version. Exported BEFORE provision.sh (whose
           # Ruby warm-up runs `bundle install`) and inherited by run-remote.sh

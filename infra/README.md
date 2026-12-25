@@ -148,6 +148,14 @@ infra/aws/bench-aws.sh deploy \
 Locally, the same variable drives the Ruby engine:
 `VALKEY_GLIDE_RUBY_VERSION=1.1.0.pre.rc2 make ruby-build`.
 
+## NUMA placement
+
+AWS runs place Valkey and the benchmark client on one NUMA node. The runner chooses the node with the most available physical cores, assigns up to four cores to Valkey, and keeps SMT siblings together. Manual runs default to `auto`. On a one-core host, Valkey and the client share that core. If the host cannot bind memory to the node, it still pins both processes to their CPU sets.
+
+Use `--placement-mode required` for performance baselines. The runner fails the readiness check if it cannot reserve separate physical cores and bind memory to the selected node. The dispatcher requires placement for `performance` and uses `auto` for `smoke` and `stability`.
+
+See `run-metadata.json` under `placement` for the requested mode, selected node, CPU lists, memory policy, and any fallback or setup error. Record a stable release with the same placement before comparing an RC.
+
 ## What lands in S3
 
 Results go to `runs/<job_id>/`. Runs launched with an explicit

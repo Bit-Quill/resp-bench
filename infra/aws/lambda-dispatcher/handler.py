@@ -209,6 +209,7 @@ class Dispatcher:
             "JobId": record.run_id,
             "MatrixName": ruby_matrix if record.client == "ruby" else f"release-{record.mode}",
             "InstanceType": instance_type,
+            "PlacementMode": "required" if record.mode == "performance" else "auto",
             "RepoTag": record.resp_bench_ref,
             "RepoUrl": self.config.resp_bench_repo_url,
             "RuntimeCapMinutes": str(runtime_cap),

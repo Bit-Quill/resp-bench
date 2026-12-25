@@ -107,6 +107,13 @@ def test_dispatch_response(dispatcher, mode):
     assert RUN_ID_FORMAT.match(result["run_id"])
 
 
+@pytest.mark.parametrize("mode, placement", [("performance", "required"), ("smoke", "auto"), ("stability", "auto")])
+def test_dispatcher_selects_placement_mode(dispatcher, aws, mode, placement):
+    result = dispatch(dispatcher, mode=mode)
+
+    assert aws[0].parameters[f"resp-bench-{result['run_id']}"]["PlacementMode"] == placement
+
+
 def test_prefix_labels_the_run_id(dispatcher):
     assert dispatch(dispatcher, prefix="nightly")["run_id"].startswith("ruby-nightly-smoke-")
 
