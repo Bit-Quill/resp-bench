@@ -210,6 +210,7 @@ class Dispatcher:
             "JobId": record.run_id,
             "MatrixName": mode_settings["matrix"],
             "InstanceType": mode_settings["instance_type"],
+            "PlacementMode": "required" if record.mode == "performance" else "auto",
             "RepoTag": record.resp_bench_ref,
             "RepoUrl": self.config.resp_bench_repo_url,
             "RuntimeCapMinutes": str(mode_settings["runtime_cap_minutes"]),
